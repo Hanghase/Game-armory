@@ -1,6 +1,10 @@
 Format orientiert an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
 
-## [1.8.0] - 2026-12-09
+## [1.7.32] - 2026-12-09
+
+_Zuerst als 1.8.0 ausgeliefert und auf Felix' Hinweis zurueckgestuft: beides
+ist Korrektur und neue Auszaehlung im Rahmen der bestehenden Faehigkeiten, keine
+neue Faehigkeit. Damit bleibt es bei der Patch-Stelle._
 
 ### TeamSpeak 6 zaehlt seine User
 
