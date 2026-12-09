@@ -1,5 +1,44 @@
 Format orientiert an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
 
+## [1.8.0] - 2026-12-09
+
+### TeamSpeak 6 zaehlt seine User
+
+Felix: *"kriegen wir fuer Teamspeak eigentlich auch einen Teilnehmer count hin?"*
+und dann: *"reine zahl, dann packen wir es als gesamt paket raus"*.
+
+Die Zahl kommt ueber ServerQuery (`clientlist`), gefiltert auf
+`client_type=0`. Der Query-Client selbst haengt in derselben Antwort und wird
+herausgefiltert - ohne den Filter haette ein leerer Server "1" gezeigt.
+
+**Kein Maximum.** TS6 liefert `virtualserver_maxclients` nicht ueber die
+Abfrage, die Grenze steht in der Config des virtuellen Servers. Felix: *"es
+reicht aber eigentlich so"*. Die Karte zeigt also "1 User", nicht "1/32".
+
+### Die Ampel gilt wieder fuer alle
+
+Felix, nach zwei missverstandenen Runden: *"die gruen gelb rot ampel war fuer
+alle anderen auch richtig, nur TeamSpeak soll rot sein"* - gemeint war gruen.
+
+| Lage | Farbe |
+|---|---|
+| max bekannt, unter der Haelfte | gruen |
+| max bekannt, ab der Haelfte | gelb (10/20 ist gelb) |
+| max bekannt, voll oder mehr | rot |
+| ohne Nenner (7d2d) | gruen |
+| TeamSpeak | immer gruen |
+| Zahl nicht lesbar | keine Farbe, `?` schwach |
+
+TS6 bleibt gruen statt gelb/rot: die Auslastung waere geraten, und eine Farbe
+auf einer geratenen Zahl ist schlimmer als keine.
+
+### Was der Test gefangen hat
+
+`playerColor()` war vollstaendig getestet - der **Aufrufer** nicht. Mit
+fehlendem `data.via` fiel TS6 still in den Ampel-Zweig, und alle Tests blieben
+gruen. Die Mutationsprobe hat die Luecke gezeigt; `refreshPlayers` wird jetzt
+mitgeprueft.
+
 ## [1.7.31] - 2026-11-26
 
 ### Audit-Spur als vergebbares Recht
