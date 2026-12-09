@@ -1735,3 +1735,123 @@ export async function installFromCurseForge({ id, name, modId, fileId, port, acc
     await rm(tmpZip, { force: true }).catch(() => {});
   }
 }
+
+// --- Compose-Stack (kind "compose", 2026-12-05: Immich) --------------------
+// Ein Stack, den die Armory SELBST anlegt. Das ist bewusst ein anderer Weg als
+// das Uebernehmen eines laufenden Stacks (adopt.js): dort liest das Panel nur,
+// hier schreibt es - Compose-Datei, .env mit Datenbank-Passwort, Datenordner.
+//
+// Reihenfolge nach der Lehre aus installFromTarball: erst ALLES pruefen (Pfad,
+// Quelle, Abbruch bei vorhandenem Ziel), dann anfassen. Bei einem Compose-Stack
+// waere ein halb angelegter Zustand besonders unangenehm: eine .env mit
+// Passwort und ein leeres Postgres-Verzeichnis sehen aus wie "fast fertig" und
+// ein zweiter Lauf bricht dann an "existiert bereits" ab.
+//
+// Sicherheitsgrenzen:
+//   * Zielpfad MUSS unter /opt liegen (gleiche Regel wie der Rack-Validator).
+//   * Die Compose-Datei kommt aus einem festen Release des Repos im Rack; der
+//     Aufrufer nennt keine URL.
+//   * Das DB-Passwort wird zufaellig erzeugt, nie vom Aufrufer uebernommen.
+//   * Die .env wird NIE ueberschrieben, wenn sie schon existiert.
+export async function installFromCompose(
+  { id, name, port, rack, log = () => {} },
+  { log: log2 = () => {} } = {},
+) {
+  const logFn = (m) => { log(m); log2(m); };
+  const v = validateInstallInput({ id, name, port });
+
+  if (!rack || rack.kind !== 'compose') {
+    throw new InstallerError('installFromCompose braucht ein Rack mit kind "compose".');
+  }
+  const repo = rack.source?.repo;
+  if (!repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    throw new InstallerError(`Rack ${rack.id}: source.repo fehlt oder ist ungültig (${JSON.stringify(repo)}).`);
+  }
+
+  const root = rack.defaultRoot;
+  if (!root || !(root === '/opt' || root.startsWith('/opt/'))) {
+    throw new InstallerError(`Zielpfad muss unter /opt liegen (ist: ${root}).`);
+  }
+  if (root.includes('..')) throw new InstallerError('Zielpfad enthält "..".');
+
+  const workDir = join(root, v.id);
+
+  // 1) Vorpruefung: vorhandenes Ziel wird NIE ueberschrieben. Dieselbe Regel
+  //    wie bei Tarball und Steam - eine von Hand gebaute Instanz bleibt heil.
+  if (await pathExists(workDir)) {
+    throw new InstallerError(
+      `Zielordner existiert bereits: ${workDir}. Ein bestehendes Verzeichnis wird nie überschrieben - `
+      + 'bitte vorher entfernen oder einen anderen Pfad waehlen.',
+    );
+  }
+
+  // 2) Release holen, BEVOR irgendetwas geschrieben wird. Ein Netzfehler darf
+  //    kein leeres Verzeichnis hinterlassen.
+  logFn(`Lade Release-Info für ${repo} …`);
+  const relRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+    headers: { 'User-Agent': 'game-armory/0.1', Accept: 'application/vnd.github+json' },
+  });
+  if (!relRes.ok) {
+    throw new InstallerError(`Release-Abfrage für ${repo} fehlgeschlagen: HTTP ${relRes.status}`);
+  }
+  const rel = await relRes.json();
+  const version = String(rel.tag_name || '').trim();
+  if (!version) throw new InstallerError(`Release von ${repo} hat kein tag_name.`);
+
+  const base = `https://github.com/${repo}/releases/download/${version}/`;
+  const composeName = rack.source?.composeAsset || 'docker-compose.yml';
+  const envName = rack.source?.envAsset || 'example.env';
+
+  const hole = async (datei) => {
+    const res = await fetch(base + datei, { headers: { 'User-Agent': 'game-armory/0.1' } });
+    if (!res.ok) throw new InstallerError(`${datei} nicht ladbar (HTTP ${res.status}) für ${version}`);
+    return res.text();
+  };
+
+  logFn(`Hole ${composeName} und ${envName} für ${version} …`);
+  const composeText = await hole(composeName);
+  const envText = await hole(envName);
+
+  // 3) Plausibilitaet der Compose, bevor sie auf die Platte geht. Eine leere
+  //    oder HTML-Fehlerseite wuerde sonst als YAML gespeichert und der Fehler
+  //    kommt erst beim `up` - nach dem Anlegen des Ordners.
+  if (!/services:\s*\n/.test(composeText)) {
+    throw new InstallerError(`${composeName} sieht nicht nach einer Compose-Datei aus (kein "services:").`);
+  }
+
+  // 4) Jetzt erst anfassen.
+  logFn(`Lege ${workDir} an …`);
+  await mkdir(workDir, { recursive: true });
+  await writeFile(join(workDir, 'docker-compose.yml'), composeText, 'utf8');
+
+  // .env: Passwort zufaellig, NIE vom Aufrufer. Nur A-Za-z0-9, weil das
+  // Postgres-Passwort sonst beim URL-Bau bricht (Vorgabe der Vorlage selbst).
+  const dbPassword = randomBytes(24).toString('base64').replace(/[^A-Za-z0-9]/g, '').slice(0, 28);
+  let env = envText
+    .replace(/^DB_PASSWORD=.*$/m, `DB_PASSWORD=${dbPassword}`)
+    .replace(/^IMMICH_VERSION=.*$/m, `IMMICH_VERSION=${version}`)
+    .replace(/^# TZ=.*$/m, 'TZ=Europe/Berlin');
+  // Fehlt eine der Zeilen in einer kuenftigen Vorlage, wird sie ergaenzt -
+  // sonst startet der Stack mit dem Platzhalter-Passwort "postgres".
+  if (!/^DB_PASSWORD=/m.test(env)) env += `\nDB_PASSWORD=${dbPassword}\n`;
+  if (!/^IMMICH_VERSION=/m.test(env)) env += `\nIMMICH_VERSION=${version}\n`;
+  await writeFile(join(workDir, '.env'), env, { encoding: 'utf8', mode: 0o600 });
+
+  // Datenordner aus der .env anlegen, sonst legt docker sie als root an und
+  // der Stack laeuft spaeter mit falschen Besitzern.
+  for (const feld of ['UPLOAD_LOCATION', 'DB_DATA_LOCATION']) {
+    const m = env.match(new RegExp(`^${feld}=(.*)$`, 'm'));
+    const wert = m ? m[1].trim() : null;
+    if (wert && wert.startsWith('./')) {
+      await mkdir(join(workDir, wert.slice(2)), { recursive: true });
+    }
+  }
+
+  logFn(`Stack angelegt: ${workDir} (${version}). Start erfolgt über den Docker-Helfer.`);
+  return {
+    workDir,
+    installedVersion: version,
+    installedVersionSource: 'github-release',
+    composeFile: join(workDir, 'docker-compose.yml'),
+  };
+}

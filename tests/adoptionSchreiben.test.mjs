@@ -289,3 +289,65 @@ test('die ATM-Marker enthalten nicht die Dateien, die es dort nicht gibt', () =>
 test('der Sword-Ordner ist der echte Pfad', () => {
   assert.equal(SWORDS_DIR, '/opt/game-armory/swords');
 });
+
+// --- Marker muessen auf der echten Platte existieren (2026-12-05) --------
+//
+// Befund: MARKER.nextcloud enthielt 'data' - das Verzeichnis gibt es in
+// /opt/nextcloud nicht. Die Struktur-Pruefung war damit fuer Nextcloud
+// dauerhaft rot, "Uebernehmen" nie anklickbar. Der Test oben war gruen, weil
+// er nur EINEN Marker prueft. Diese Tests pruefen alle.
+
+test('fuer Immich gibt es Struktur-Marker', () => {
+  const m = markerFuer('immich');
+  assert.ok(Array.isArray(m) && m.length > 0, 'keine Marker fuer immich');
+  assert.ok(m.includes('docker-compose.yml'));
+});
+
+// Jeder Marker gegen das echte Verzeichnis. Existiert das Verzeichnis auf
+// diesem Host nicht, wird uebersprungen - ein Test ueber fremde Hosts waere
+// eine Behauptung, keine Messung.
+import { existsSync } from 'node:fs';
+
+for (const [rack, pfad] of [['nextcloud', '/opt/nextcloud'], ['immich', '/opt/immich']]) {
+  test(`Marker fuer ${rack} existieren wirklich in ${pfad}`, { skip: !existsSync(pfad) }, () => {
+    const marker = markerFuer(rack);
+    assert.ok(Array.isArray(marker), `keine Marker fuer ${rack}`);
+    const fehlend = marker.filter((m) => !existsSync(`${pfad}/${m}`));
+    assert.deepEqual(fehlend, [],
+      `Marker ohne Datei: ${fehlend.join(', ')} - die Struktur-Pruefung waere dauerhaft rot`);
+  });
+}
+
+// --- installedVersion traegt eine VERSION, keine Beschreibung (2026-12-05)
+//
+// Live im ersten echten Sword: dort stand "Immich (Fotos) - Compose-Stack
+// unter /opt/immich". Ursache: baueAdoptiertenSword nahm `beschreibung` und
+// schrieb sie nach installedVersion. Das Schema sagt: installedVersion ist
+// die Version der Instanz.
+
+test('installedVersion enthaelt die uebergebene Version', () => {
+  const s = baueAdoptiertenSword({
+    id: 'immich', rackId: 'immich', name: 'Immich', port: 2283,
+    control: { type: 'docker' }, logs: undefined, version: 'v3.4.2',
+  });
+  assert.equal(s.installedVersion, 'v3.4.2');
+});
+
+test('ohne Version steht "vorgefunden" - nie eine leere Zeichenkette', () => {
+  // Ein leeres Feld waere laut Schema ungueltig; der Sword verschwaende beim
+  // naechsten loadSwords().
+  const s = baueAdoptiertenSword({
+    id: 'x', rackId: 'x', name: 'X', port: 1,
+    control: { type: 'docker' }, logs: undefined,
+  });
+  assert.equal(s.installedVersion, 'vorgefunden');
+});
+
+test('eine Beschreibung landet NICHT in installedVersion', () => {
+  const s = baueAdoptiertenSword({
+    id: 'x', rackId: 'x', name: 'X', port: 1,
+    control: { type: 'docker' }, logs: undefined,
+    beschreibung: 'Ein langer Satz ueber den Stack',
+  });
+  assert.doesNotMatch(String(s.installedVersion), /Ein langer Satz/);
+});

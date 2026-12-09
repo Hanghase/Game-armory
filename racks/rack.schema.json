@@ -155,7 +155,8 @@
             "github",
             "local",
             "zip",
-            "upload"
+            "upload",
+            "compose"
           ]
         },
         "projectId": {

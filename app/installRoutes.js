@@ -41,7 +41,7 @@ import { checkSwordVersion } from './versionCheck.js';
 import { serviceStatus, dockerImageUpdate } from './control.js';
 import { loadRacks, getRacks, getRack, getRackDiagnostics, createRack, updateRack, deleteRack, RackError } from './racks.js';
 import { readConfig, writeConfig, SUPPORTED_GAMES } from './configEditor.js';
-import { installFromZip, installFromCurseForge, installFromSteam, downloadGithubAsset, installFromTarball, acceptEulaForRack, InstallerError } from './installer.js';
+import { installFromZip, installFromCurseForge, installFromSteam, downloadGithubAsset, installFromTarball, installFromCompose, acceptEulaForRack, InstallerError } from './installer.js';
 import { updateFromZip, updateFromCurseForge, updateFromSteam, updateFromGithub, getUpdateState, UpdaterError } from './updater.js';
 import { removeSword, SwordDeleteError } from './swordDelete.js';
 import { setPendingRestart, clearPendingRestart } from './pendingRestart.js';
@@ -1009,6 +1009,10 @@ const INSTALL_TYPE_FOR_METHOD = {
   // geladen wird - der Wert steht hier, damit ein Rack mit
   // installMethod 'docker' nicht als "unbekannte Methode" abgewiesen wird.
   docker: 'docker',
+  // 2026-12-05 (Immich): ein Compose-Stack, den die Armory selbst anlegt.
+  // Das ist NICHT 'docker' - 'docker' uebernimmt einen laufenden Stack,
+  // 'compose' installiert einen neuen. Zwei Absichten, zwei Werte.
+  compose: 'compose',
 };
 
 installRouter.post('/installs', requirePerm('sword.create'), async (req, res) => {
@@ -1132,6 +1136,18 @@ installRouter.post('/installs', requirePerm('sword.create'), async (req, res) =>
       } finally {
         await rm(dl.path, { force: true });
       }
+    } else if (source.type === 'compose') {
+      // Compose-Stack (Immich): die Armory legt ihn selbst an. Pfad, Repo und
+      // Dateinamen kommen aus dem Rack und der Release-Abfrage - nicht aus dem
+      // Request. Das DB-Passwort erzeugt installFromCompose zufaellig.
+      const rackRoot = (typeof root === 'string' && root.trim() !== '')
+        ? root.trim()
+        : (rack?.defaultRoot ?? null);
+      const rackFuerInstall = rackRoot ? { ...rack, defaultRoot: rackRoot } : rack;
+      result = await installFromCompose(
+        { id, name, port, rack: rackFuerInstall },
+        { log },
+      );
     } else {
       throw new InstallerError(`Unbekannter source.type: ${source.type}`);
     }

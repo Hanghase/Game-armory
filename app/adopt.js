@@ -48,6 +48,34 @@ export const DIENSTARTEN = [
       return null;
     },
   },
+  {
+    id: 'immich',
+    rackId: 'immich',
+    label: 'Immich',
+    // Live erwischt 2026-12-05: Immich lief unter /opt/immich, war aber kein
+    // Adoptions-Kandidat - weil diese Tabelle nur Nextcloud kannte. Die Folge
+    // war genau das, was Felix sah: der Reiter "Immich" existierte, die
+    // Instanz nicht. Ohne Kandidat kein Adoptions-Angebot, ohne Adoption kein
+    // Sword.
+    //
+    // Erkannt wird an den Images, NICHT am Projektnamen: der Stack heisst
+    // "immich", aber ein fremder Stack darf sich genauso nennen. Beweis ist
+    // der Server-Container von ghcr.io/immich-app. Die Datenbank ist
+    // `ghcr.io/immich-app/postgres` und traegt damit denselben Namensraum -
+    // sie zaehlt deshalb nicht als Beleg fuer "eigene Datenbank" im Sinne der
+    // Nextcloud-Pruefung, sondern ist Teil von Immich selbst.
+    erkennen(container) {
+      const images = container.map((c) => c.image).filter(Boolean);
+      const hatServer = images.some((i) => /^ghcr\.io\/immich-app\/immich-server([:@]|$)/.test(i));
+      if (!hatServer) return null;
+      const hatDb = images.some((i) => /^(postgres|ghcr\.io\/immich-app\/postgres)([:@]|$)/.test(i));
+      if (hatDb) return { sicher: true };
+      return {
+        sicher: false,
+        grund: 'Immich-Server gefunden, aber keine Datenbank im selben Stack',
+      };
+    },
+  },
 ];
 
 // --- Container-Abfrage ----------------------------------------------------

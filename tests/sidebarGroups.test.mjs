@@ -83,3 +83,28 @@ test('ein Rack ohne kind gilt als Spiel-Rack (Bestand)', async () => {
   assert.equal(gruppen.find((g) => g.key === 'homelab'), undefined);
   assert.ok(gruppen.find((g) => g.key === 'minecraft'));
 });
+
+// --- kind 'compose' (2026-12-05, Immich) ------------------------------------
+// Ein Compose-Rack hat kein `game`. Vor dem Fix fiel es in die Spiel-Gruppe
+// und erschien dort unter dem rohen Schluessel "andere" - dieselbe Klasse
+// Fehler, die diese Datei oben schon fuer 'service' beschreibt.
+test('ein Compose-Rack landet bei den Diensten, nicht bei den Spielen', async () => {
+  const ctx = await ladeFunktionen();
+  const gruppen = ctx.groupRacks([
+    { id: 'immich', kind: 'compose', name: 'Immich' },
+    { id: '7d2d', kind: 'game', game: '7d2d', name: '7 Days' },
+  ]);
+
+  const homelab = gruppen.find((g) => g.key === 'homelab');
+  assert.ok(homelab, 'keine Dienst-Gruppe angelegt');
+  // [...map()] kopiert in den Test-Realm - sonst prueft deepEqual auch den
+  // Prototyp des vm-Kontexts und schlaegt fehl, obwohl beide Listen gleich
+  // aussehen (genau dieser Fehler, live beim ersten Lauf).
+  assert.deepEqual([...homelab.racks.map((r) => r.id)], ['immich'],
+    'Compose-Rack nicht in der Dienst-Gruppe');
+
+  // DER Punkt: es darf NICHT zusaetzlich unter "andere" auftauchen.
+  const andere = gruppen.find((g) => g.key === 'andere');
+  assert.equal(andere, undefined,
+    'Compose-Rack erschien unter dem rohen Schluessel "andere"');
+});

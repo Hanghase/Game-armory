@@ -109,9 +109,14 @@ test('das Panel schickt kandidat, id, rackId, port, arbeitsVerzeichnis', () => {
   // Die Feldnamen muessen zu dem passen, was die Route liest. Ein Tippfehler
   // hier ergibt keinen Fehler, sondern null-Werte - und die Pruefung schlaegt
   // dann an einer Stelle an, die nichts mit der Ursache zu tun hat.
-  const eingabe = js.slice(js.indexOf('function adoptEingabe'));
+  // Schnitt bis zum Ende der FUNKTION, nicht nach 600 Zeichen: ein neuer
+  // Kommentar im Block schob die letzten Felder aus dem Fenster und der Test
+  // wurde rot, ohne dass sich am Verhalten etwas geaendert hatte (live beim
+  // Ergaenzen der Log-Quelle am 2026-12-05).
+  const a = js.indexOf('function adoptEingabe');
+  const eingabe = js.slice(a, js.indexOf('\n}', a) + 2);
   for (const feld of ['kandidat', 'id', 'rackId', 'port', 'arbeitsVerzeichnis']) {
-    assert.match(eingabe.slice(0, 600), new RegExp(`${feld}:`),
+    assert.match(eingabe, new RegExp(`${feld}:`),
       `adoptEingabe() schickt ${feld} nicht`);
   }
 });
@@ -157,4 +162,28 @@ test('eine Aenderung an den Feldern macht die Pruefung ungueltig', () => {
   // mit dem alten "ok" eintragen.
   assert.match(js, /addEventListener\('input'/,
     'Feld-Aenderungen muessen die Pruefung zuruecksetzen');
+});
+
+// --- adoptEingabe schickt die Log-Quelle mit (2026-12-05) ----------------
+//
+// Befund live: `adoptEingabe()` gab kein `logs` weiter. pruefeLogquelle sah
+// `undefined` und meldete "keine Log-Quelle bekannt" - bei JEDEM Kandidaten.
+// "Uebernehmen" blieb damit dauerhaft deaktiviert. Ein Nutzer sieht nur einen
+// grauen Knopf, keinen Grund.
+
+test('adoptEingabe schickt eine Log-Quelle mit', () => {
+  const a = js.indexOf('function adoptEingabe()');
+  assert.ok(a > 0, 'adoptEingabe nicht gefunden');
+  const b = js.indexOf('\n}', a);
+  const block = js.slice(a, b + 2);
+
+  assert.match(block, /logs/, 'adoptEingabe gibt kein logs-Feld zurueck');
+  assert.match(block, /type:\s*'docker'/, 'die Log-Art fehlt');
+  assert.match(block, /service:/, 'der Log-Dienst fehlt');
+});
+
+test('die Route liest das logs-Feld, das die Oberflaeche schickt', () => {
+  // Namen muessen auf beiden Seiten gleich sein - genau daran sind am
+  // 2026-11-09 vier Fehler gescheitert.
+  assert.match(route, /logs:\s*eingabe\.logs/, 'die Route liest eingabe.logs nicht');
 });

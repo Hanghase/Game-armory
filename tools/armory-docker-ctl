@@ -58,7 +58,14 @@ MAX_LINES=2000
 # kommt nicht durch.
 STACKS="
 nextcloud|/opt/nextcloud/docker-compose.yml|nc-app nc-db nc-redis
+immich|/opt/immich/docker-compose.yml|
 "
+# Eintrag immich (2026-12-05): Dienste absichtlich LEER. Dann liest der
+# Helfer die Liste aus der Compose-Datei (docker compose config --services) -
+# und das sind genau vier: immich-server, immich-machine-learning, redis,
+# database. Haette ich sie hier fest eingetragen, muesste der Eintrag bei
+# jedem Immich-Update nachgezogen werden; ein vergessener Dienst waere im
+# Panel unsichtbar und Liesse sich nicht starten, ohne dass es auffiele.
 
 # --- Erlaubte Pfad-Wurzel ---------------------------------------------------
 # Auch wenn der Pfad aus der Tabelle kommt: er wird gegen diese Wurzel

@@ -65,7 +65,14 @@ export function baueControl(kandidat, arbeitsVerzeichnis) {
  * Was ein uebernommener Sword mindestens braucht.
  * Alles andere kommt aus dem Rack oder bleibt leer.
  */
-export function baueAdoptiertenSword({ id, rackId, name, port, control, logs, beschreibung }) {
+export function baueAdoptiertenSword({ id, rackId, name, port, control, logs, version }) {
+  // 2026-12-05: hier stand `beschreibung`, und der Wert landete in
+  // `installedVersion`. Folge im ersten echten Sword: dort stand der Satz
+  // "Immich (Fotos) - Compose-Stack unter /opt/immich" statt einer Version.
+  // installedVersion ist laut Schema die VERSION der Instanz - eine
+  // Beschreibung dort ist ein Datenfehler, der jede Versionspruefung
+  // vergiftet. Die Beschreibung gehoert ins Feld `beschreibung` (falls das
+  // Schema es kennt), die Version nach installedVersion.
   return {
     $schema: './sword.schema.json',
     id,
@@ -78,7 +85,7 @@ export function baueAdoptiertenSword({ id, rackId, name, port, control, logs, be
     // Die Herkunft ist der Kern der Adoption: dieser Sword wurde NICHT
     // installiert, sondern vorgefunden.
     installedVersionSource: 'existing',
-    installedVersion: beschreibung ?? 'vorgefunden',
+    installedVersion: String(version ?? '').trim() || 'vorgefunden',
     tier: 'free',
   };
 }
@@ -211,7 +218,15 @@ export async function schreibeHerkunft(arbeitsVerzeichnis, daten, deps = {}) {
 // jede Pruefung rot.
 
 export const MARKER = {
-  nextcloud: ['docker-compose.yml', 'data'],
+  // 2026-12-05: 'data' stand hier seit dem Einbau - und existiert in dieser
+  // Installation NICHT (live nachgesehen: /opt/nextcloud hat kein data/, die
+  // Daten liegen im Docker-Volume). Damit war die Struktur-Pruefung fuer
+  // Nextcloud dauerhaft rot und "Uebernehmen" nie anklickbar.
+  nextcloud: ['docker-compose.yml'],
+  // Immich legt library/ beim ersten Start an (UPLOAD_LOCATION=./library).
+  // postgres/ ebenso (DB_DATA_LOCATION). Beides steht in der .env, die der
+  // Installer schreibt - hier nur, was wirklich auf der Platte liegt.
+  immich: ['docker-compose.yml', 'library', 'postgres'],
   atm11: ['startserver.sh', 'user_jvm_args.txt', 'mods', 'libraries/net/neoforged', 'server.properties', 'world'],
   atm10: ['startserver.sh', 'user_jvm_args.txt', 'mods', 'libraries/net/neoforged', 'server.properties', 'world'],
 };

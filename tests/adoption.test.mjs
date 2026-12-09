@@ -383,3 +383,58 @@ test('die Beschreibung kann einen Dienst ausmachen, wenn der Name nichts sagt', 
   // mit "Minecraft Server" schon.
   assert.equal(istServerUnit({ unit: 'mc1.service', beschreibung: 'Minecraft Server' }), true);
 });
+
+// --- Immich (2026-12-05) -------------------------------------------------
+// Befund live: Immich lief unter /opt/immich, war aber kein Kandidat. Die
+// Folge war genau das, was Felix sah - Reiter ja, Instanz nein.
+
+test('Immich wird aus Server + postgres im selben Stack erkannt', () => {
+  const stack = {
+    name: 'immich',
+    dienste: [
+      { service: 'immich-server', image: 'ghcr.io/immich-app/immich-server:v3.4.2', laeuft: true },
+      { service: 'database', image: 'ghcr.io/immich-app/postgres:14-vectorchord0.4.3', laeuft: true },
+      { service: 'redis', image: 'valkey/valkey:9', laeuft: true },
+    ],
+  };
+  const art = erkenneDienstart(stack);
+  assert.ok(art, 'Immich muss erkannt werden');
+  assert.equal(art.id, 'immich');
+  assert.equal(art.rackId, 'immich');
+  assert.equal(art.sicher, true);
+});
+
+test('ein fremder Stack namens "immich" ohne Immich-Images wird NICHT erkannt', () => {
+  // Der Projektname ist KEIN Beweis - dieselbe Falle wie bei "nc-app".
+  const stack = {
+    name: 'immich',
+    dienste: [{ service: 'web', image: 'eigenes/irgendwas:1.0', laeuft: true }],
+  };
+  assert.equal(erkenneDienstart(stack), null);
+});
+
+test('Immich-Server ohne Datenbank wird als UNSICHER gemeldet, nicht abgelehnt', () => {
+  const stack = {
+    name: 'halb',
+    dienste: [
+      { service: 'immich-server', image: 'ghcr.io/immich-app/immich-server:release', laeuft: true },
+    ],
+  };
+  const art = erkenneDienstart(stack);
+  assert.ok(art, 'der Server wurde gefunden und soll gemeldet werden');
+  assert.equal(art.sicher, false);
+  assert.match(art.grund, /keine Datenbank/);
+});
+
+test('ein Image, das nur mit "immich" anfaengt, zaehlt nicht als Immich', () => {
+  // /^ghcr\.io\/immich-app\/immich-server([:@]|$)/ - "immich-server-fake"
+  // darf nicht durchrutschen.
+  const stack = {
+    name: 'fake',
+    dienste: [
+      { service: 'x', image: 'ghcr.io/immich-app/immich-server-fake:1', laeuft: true },
+      { service: 'db', image: 'postgres:16', laeuft: true },
+    ],
+  };
+  assert.equal(erkenneDienstart(stack), null);
+});

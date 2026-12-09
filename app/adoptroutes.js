@@ -141,7 +141,11 @@ adoptRouter.post('/adopt', requirePerm('sword.create'), async (req, res) => {
       port: Number(body.port),
       control,
       logs: body.logs,
-      beschreibung: body.beschreibung,
+      // 2026-12-05: hier stand `beschreibung: body.beschreibung` - sie landete
+      // in installedVersion. Ein Aufrufer, der eine Version angibt, meint die
+      // Version; ohne Angabe bleibt es bei "vorgefunden" (dann traegt der
+      // Mensch sie im Panel nach, wie es das Schema verlangt).
+      version: body.version,
     });
 
   const vorhandene = getSwords().map((s) => s.id);

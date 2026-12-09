@@ -41,7 +41,23 @@ let rackWarnings = [];  // weiche Hinweise (z.B. unbekannte Felder), Rack laedt 
 //
 // Ohne `kind` gilt 'game' - alle Bestands-Racks bleiben damit gueltig, ohne
 // dass eine Datei angefasst werden muss.
-const KINDS = ['game', 'service'];
+const KINDS = ['game', 'service', 'compose'];
+// Drei Arten, drei Absichten - bewusst getrennt, weil 'service' bisher
+// ausdruecklich NICHT installiert (Kommentar an INSTALL_METHODS: "Wer ein
+// Docker-Rack anlegt, meint verwalten, nicht installieren"). Diese
+// Entscheidung bleibt bestehen.
+//
+// 'compose' (2026-12-05, Immich): ein Docker-Stack, den die Armory SELBST
+// anlegt. Er braucht eine installierbare Quelle (Compose-Datei + .env-Vorlage
+// aus einem Release) und einen festen Zielpfad. Der Unterschied zu 'service'
+// ist nicht kosmetisch: 'service' darf nicht schreiben, 'compose' muss es.
+const COMPOSE_REQUIRED_FIELDS = ['installMethod', 'defaultRoot', 'source'];
+// Felder, die ein Compose-Rack NICHT haben darf: alles, was einen
+// systemd-Dienst oder ein Spiel beschreibt. Ein Stack hat keine Unit.
+const COMPOSE_FORBIDDEN_FIELDS = [
+  'game', 'loader', 'javaRequired', 'startScript', 'startArgs', 'saveDir',
+  'logFile', 'packMarkers', 'configTemplate', 'configFile', 'eula',
+];
 
 // Felder, die NUR ein Spiel-Rack braucht (es wird etwas installiert).
 const GAME_REQUIRED_FIELDS = [
@@ -68,7 +84,10 @@ const REQUIRED_FIELDS = [...BASE_REQUIRED_FIELDS, ...GAME_REQUIRED_FIELDS];
 const GAMES = ['minecraft', '7d2d', 'teamspeak3', 'teamspeak6', 'satisfactory'];
 const LOADERS = ['vanilla', 'neoforge', 'forge', 'fabric', 'quilt', 'paper', 'spigot', 'purpur', 'native'];
 const TIERS = ['free', 'premium'];
-const INSTALL_METHODS = ['curseforge', 'steamcmd', 'zip', 'upload', 'github', 'docker'];
+const INSTALL_METHODS = ['curseforge', 'steamcmd', 'zip', 'upload', 'github', 'docker',
+  // compose (2026-12-05, Immich): legt einen Compose-Stack selbst an.
+  // Getrennt von 'docker', das einen laufenden Stack nur uebernimmt.
+  'compose'];
   // 'docker' (Karte 28, 2026-11-10): ein LAUFENDER Compose-Stack wird
   // uebernommen, nicht installiert. Deshalb steht 'docker' NICHT in
   // SOURCE_TYPES - es gibt keine Quelle, aus der geladen wird. Wer ein
@@ -79,7 +98,12 @@ const INSTALL_METHODS = ['curseforge', 'steamcmd', 'zip', 'upload', 'github', 'd
 // -> source.path, :1052 'upload' -> source.uploadId) und
 // INSTALL_TYPE_FOR_METHOD (:977) sie als Zielwert bildet - ein ZIP-Rack
 // liess sich dadurch gar nicht erst anlegen.
-const SOURCE_TYPES = ['curseforge', 'modrinth', 'ftb', 'steam', 'github', 'local', 'zip', 'upload'];
+const SOURCE_TYPES = ['curseforge', 'modrinth', 'ftb', 'steam', 'github', 'local', 'zip', 'upload',
+  // compose (2026-12-05, Immich): die Quelle ist ein GitHub-Release, aus dem
+  // Compose-Datei und .env-Vorlage geladen werden. Sie fehlte hier, obwohl
+  // installRoutes.js den Typ bedient - ein solches Rack waere im Editor nicht
+  // anlegbar gewesen (dieselbe Luecke wie bei zip/upload am 2026-11-06).
+  'compose'];
 
 const ID_RE = /^[a-z0-9][a-z0-9._-]*$/;
 const ROOT_RE = /^\/[a-zA-Z0-9._/-]+$/;
@@ -110,6 +134,15 @@ function validateRack(rack, filename, warnings) {
     const verboten = INSTALLER_FIELDS.filter((f) => rack[f] !== undefined);
     if (verboten.length > 0) {
       fail(filename, `Ein Dienst-Rack (kind "service") darf keine Installer-Felder haben: ${verboten.join(', ')}`);
+    }
+  } else if (kind === 'compose') {
+    const missingCompose = COMPOSE_REQUIRED_FIELDS.filter((f) => rack[f] === undefined);
+    if (missingCompose.length > 0) {
+      fail(filename, `Compose-Rack: Pflichtfelder fehlen: ${missingCompose.join(', ')}`);
+    }
+    const verbotenCompose = COMPOSE_FORBIDDEN_FIELDS.filter((f) => rack[f] !== undefined);
+    if (verbotenCompose.length > 0) {
+      fail(filename, `Ein Compose-Rack (kind "compose") darf keine Spiel-/Unit-Felder haben: ${verbotenCompose.join(', ')}`);
     }
   } else {
     const missing = REQUIRED_FIELDS.filter((f) => rack[f] === undefined);

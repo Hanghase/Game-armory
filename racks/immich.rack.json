@@ -1,0 +1,23 @@
+{
+  "$schema": "./rack.schema.json",
+  "kind": "compose",
+  "id": "immich",
+  "name": "Immich",
+  "description": "Fotos und Videos selbst gehostet - Compose-Stack mit Postgres, Redis und Machine Learning",
+  "icon": "service",
+  "tier": "premium",
+  "licenseRequired": false,
+  "singleton": true,
+  "installMethod": "compose",
+  "defaultRoot": "/opt",
+  "source": {
+    "type": "compose",
+    "repo": "immich-app/immich",
+    "composeAsset": "docker-compose.yml",
+    "envAsset": "example.env",
+    "versionPattern": "^v\\d+\\.\\d+\\.\\d+$"
+  },
+  "ports": {
+    "web": 2283
+  }
+}

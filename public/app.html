@@ -198,7 +198,7 @@
        Grenze genau bei max/2: 10/20 ist NICHT "unter der Haelfte" -> gelb.
        Die Rechnung macht das Frontend (pcolor), nicht das CSS. */
     .players { margin-left: 2px; padding-left: 8px; border-left: 1px solid var(--border);
-      font-size: 12.5px; color: var(--muted); flex: none; }
+      font-size: 12.5px; color: var(--muted); flex: none; white-space: nowrap; }
     .players .pcount { font-variant-numeric: tabular-nums; font-weight: 600; }
     .players.p-low  .pcount { color: var(--green); }
     .players.p-mid  .pcount { color: var(--yellow); }
@@ -634,6 +634,10 @@
                  uebernommen, nicht installiert. Ein docker-Rack braucht
                  deshalb keine Quelle (kein source-Feld). -->
             <option value="docker">docker</option>
+            <!-- 2026-12-05 (Immich): compose legt einen Stack selbst an und
+                 braucht eine Quelle (Repo + Dateinamen im Rack). Nicht zu
+                 verwechseln mit docker - das uebernimmt nur. -->
+            <option value="compose">compose</option>
           </select>
         </div>
       </div>
@@ -674,6 +678,7 @@
             <option value="local">local</option>
             <option value="zip">zip</option>
             <option value="upload">upload</option>
+            <option value="compose">compose</option>
           </select>
         </div>
         <div>
@@ -1231,6 +1236,7 @@ durchgelassen und der Vorfall geloggt (fail-open).</p>
           <button class="ghost" data-tab="steam">Steam</button>
           <button class="ghost" data-tab="github">GitHub-Release</button>
           <button class="ghost" data-tab="docker">Docker-Image</button>
+          <button class="ghost" data-tab="compose">Compose-Stack</button>
         </div>
 
         <div id="upTabDocker" style="display:none;">
@@ -1249,6 +1255,18 @@ durchgelassen und der Vorfall geloggt (fail-open).</p>
             Ein Update zieht das Datenbankschema mit hoch. Ein Zurück auf das alte
             Image ist danach nicht mehr möglich — der Rückweg ist das Backup.
           </p>
+        </div>
+
+        <div id="upTabCompose" style="display:none;">
+          <h4>Compose-Stack installieren</h4>
+          <p class="hint">Die Armory lädt die Compose-Datei und die Vorlage der
+            Umgebungsvariablen aus dem offiziellen Release dieses Racks und legt
+            den Stack unter der Installationswurzel an. Das Datenbank-Passwort
+            wird dabei zufällig erzeugt und liegt in der <code class="pathhint">.env</code>
+            mit Rechten 600.</p>
+          <p class="hint">Ein bereits vorhandenes Zielverzeichnis wird <b>nie</b>
+            überschrieben — der Lauf bricht dann ab, bevor etwas geschrieben wird.</p>
+          <p class="hint">Quelle: <code class="pathhint" id="upComposeSource">—</code></p>
         </div>
 
         <div id="upTabGithub" style="display:none;">
