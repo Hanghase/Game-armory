@@ -19,7 +19,7 @@ import { loadPendingRestarts, getPendingRestart, clearPendingRestart } from './p
 import { loadRacks, getRack } from './racks.js';
 import { serviceAction, serviceStatus, streamLogs, withReadiness,
   controlKind, dockerStatus, dockerAction, dockerImageUpdate,
-  dockerReihenfolge, rconBefehl, serverSpieler, telnetSpieler, ts6Befehl } from './control.js';
+  dockerReihenfolge, rconBefehl, serverSpieler, telnetSpieler, ts6Spieler, ts6Befehl } from './control.js';
 import { authRouter } from './authRoutes.js';
 import { installRouter } from './installRoutes.js';
 import { arsenalRouter } from './arsenalRoutes.js';
@@ -503,16 +503,21 @@ function hasServerConfig(workingDir) {
 //   sonst                 -> nein (gar keine Zeile auf der Karte)
 function canCountPlayers(sword) {
   if (sword?.rcon) return true;
+  // TeamSpeak 6: eigenes Abfrage (ServerQuery "clientlist"), kein RCON und
+  // keine serverconfig.xml. Die query-Sektion im Sword IST der Beleg, dass
+  // dieser Server zaehlbar ist.
+  if (sword?.query) return true;
   const wd = sword?.control?.workingDir;
   return Boolean(wd) && hasServerConfig(wd);
 }
 
 // GET /api/swords/:id/players   (seit 2026-11-11)
 //
-// Spielerzahl eines Servers. Zwei Wege, je nach Spiel:
+// Spielerzahl eines Servers. Drei Wege, je nach Spiel:
 //   rcon im Sword    -> Minecraft, Befehl "list"
-//   kein rcon        -> 7 Days to Die, Befehl "lp" ueber Telnet
-//   beides nicht     -> 400 mit klarer Meldung
+//   query im Sword   -> TeamSpeak 6, "clientlist" (client_type=0)
+//   workingDir+config -> 7 Days to Die, Befehl "lp" ueber Telnet
+//   keins davon      -> 400 mit klarer Meldung
 //
 // Die Befehle stehen im jeweiligen Helfer fest, es kommt KEINE Nutzereingabe
 // durch - reiner Lesezugriff. Siehe serverSpieler()/telnetSpieler() in
@@ -542,6 +547,12 @@ app.get('/api/swords/:id/players', requireAuth, async (req, res) => {
   if (sword.rcon) {
     ergebnis = await serverSpieler(id);
     via = 'rcon';
+  } else if (sword.query) {
+    // TeamSpeak 6: "clientlist" ueber den ServerQuery-Helfer, Filter
+    // client_type=0 (sonst zaehlt sich der Query-Client selbst mit).
+    // Kein max bei TS6 - die Karte zeigt dann die reine Zahl.
+    ergebnis = await ts6Spieler(id);
+    via = 'query';
   } else if (canCountPlayers(sword)) {
     // Kein RCON, aber ein Spielverzeichnis MIT serverconfig.xml: 7d2d-Fall.
     // Der Helfer prueft selbst, ob Telnet an ist und ob der Port auf

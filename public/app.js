@@ -233,16 +233,21 @@
       }
     }
 
-    // Farbe nach Auslastung (Felix, 2026-11-11):
+    // Farbe der Spielerzahl = Auslastungs-Ampel (Felix, 2026-11-11):
     //   unter der Haelfte      -> 'p-low'  (gruen)
-    //   Haelfte bis fast voll -> 'p-mid'  (gelb)
-    //   voll                  -> 'p-full' (rot)
-    // Grenzen: 10/20 ist gelb (NICHT "unter der Haelfte"), 19/20 gelb, 20/20 rot.
+    //   Haelfte bis fast voll -> 'p-mid'  (gelb)  10/20 ist gelb, nicht gruen
+    //   voll und mehr         -> 'p-full' (rot)   20/20 rot, 22/20 auch rot
+    // Diese Ampel gilt fuer ALLE Server mit bekanntem Maximum.
     //
-    // Unbekannte Zahlen (count/max fehlen oder 0) geben null zurueck - dann
-    // wird NICHTS eingefaerbt. Eine Farbe auf einer geratenen Auslastung
-    // waere schlimmer als keine Farbe.
-    function playerColor(count, max) {
+    // Ausnahme TeamSpeak 6 (Felix, 2026-12-09): ohne `max` gaebe es keine
+    // Auslastung - und die echte Grenze steht in der Config des virtuellen
+    // Servers, nicht in unserer Datenbank. Statt eine Zahl zu erfinden, ist
+    // die TS6-Zahl einheitlich GRUEN: sie sagt "jemand ist da", nicht "es ist
+    // leer". Bewusst KEIN gelb/rot aus geratenem Nenner.
+    //
+    // Unlesbare Zahlen geben null - dann wird nichts eingefaerbt ("?" ist
+    // keine Auslastung).
+    function playerColor(count, max, via) {
       // WICHTIG: hier NICHT einfach Number() nehmen. Number(null) ist 0 und
       // Number('') ist 0 - damit haette "unbekannt" plotzlich die Farbe fuer
       // "0 Spieler" (gruen) bekommen. Ein Test hat genau das gefangen.
@@ -256,11 +261,11 @@
         return NaN;   // null, undefined, '', Objekte, boolesche Werte
       };
       const c = zahl(count);
-      const m = zahl(max);
       if (!Number.isFinite(c)) return null;
-      // Ohne Maximum (7d2d liefert keins) gibt es keine Auslastung und damit
-      // keine Ampel. Die Zahl steht trotzdem da - nur eben ohne Farbe.
-      if (!Number.isFinite(m) || m <= 0) return null;
+      // TeamSpeak und alles ohne Nenner-Logik: gemessen und da -> gruen.
+      if (via === 'query') return 'p-low';
+      const m = zahl(max);
+      if (!Number.isFinite(m) || m <= 0) return 'p-low';
       if (c >= m) return 'p-full';
       if (c < m / 2) return 'p-low';
       return 'p-mid';
@@ -277,6 +282,23 @@
     //   "?"           -> Antwort unlesbar (nicht: 0)
     //   "—"           -> nicht abrufbar (Server aus)
     // Nie eine 0 zeigen, wo "weiss ich nicht" gilt - das waere eine Luege.
+    // Beschriftung der Spielerzahl. EINE Stelle fuer "1", "1 User" und "3/20":
+    //
+    //   mit Maximum      -> "3/20"    (Minecraft, RCON "list")
+    //   ohne, via query  -> "1 User"  (TeamSpeak 6 - heisst "User", nicht "Spieler")
+    //   ohne, ohne query -> "2"       (7d2d, Telnet - reine Zahl)
+    //
+    // "User" ist im Deutschen in beiden Zahlen gleich (1 User, 2 User), also
+    // keine Pluralform. Ein Test haelt das fest - ohne ihn waere "1" nach der
+    // naechsten Aufraeumrunde wieder da.
+    function playerLabel(data) {
+      if (data.max !== null && data.max !== undefined) {
+        return data.count + '/' + data.max;
+      }
+      const z = String(data.count);
+      return data.via === 'query' ? z + ' User' : z;
+    }
+
     async function refreshPlayers(id, el) {
       const { status, data } = await api(`/api/swords/${id}/players`);
       const cEl = el.querySelector('.pcount');
@@ -300,10 +322,8 @@
 
       // Ohne Maximum (7d2d): nur die Zahl, kein "3/?" - der Schraegstrich
       // ins Leere sieht aus wie ein Fehler. Mit Maximum: "3/20".
-      cEl.textContent = (data.max === null || data.max === undefined)
-        ? String(data.count)
-        : data.count + '/' + data.max;
-      const farbe = playerColor(data.count, data.max);
+      cEl.textContent = playerLabel(data);
+      const farbe = playerColor(data.count, data.max, data.via);
       if (farbe) el.classList.add(farbe);
       // Tooltip: die Namen stehen nur hier, nicht auf der Karte.
       el.title = data.online && data.online.length
@@ -1706,6 +1726,20 @@ function arsenalLabel(id) {
       if (ghTab) ghTab.style.display = tab === 'github' ? 'block' : 'none';
       const dkTab = document.getElementById('upTabDocker');
       if (dkTab) dkTab.style.display = tab === 'docker' ? 'block' : 'none';
+      // Compose-Stack (2026-12-05, Immich). Ohne diese Zeile blieb das Panel
+      // unsichtbar, waehrend der Button anklickbar war - der Tab haette
+      // "nichts" gezeigt und die Installation waere nicht ausloesbar.
+      const cpTab = document.getElementById('upTabCompose');
+      if (cpTab) cpTab.style.display = tab === 'compose' ? 'block' : 'none';
+      if (tab === 'compose') {
+        const quelle = document.getElementById('upComposeSource');
+        if (quelle) {
+          const r = selectedRack;
+          const repo = r?.source?.repo ?? null;
+          // Kein erfundener Text: wenn das Rack nichts hergibt, sagen wir das.
+          quelle.textContent = repo ? (repo + ' — ' + (r.source.composeAsset ?? 'docker-compose.yml')) : 'vom Rack nicht angegeben';
+        }
+      }
       if (tab === 'docker') dockerTabLaden();
       document.querySelectorAll('#upTabs button').forEach((b) => {
         b.classList.toggle('active', b.dataset.tab === tab);
@@ -1968,6 +2002,17 @@ function arsenalLabel(id) {
       const rack = (upMode === 'update' && upSword)
         ? (racksCache.find((r) => r.id === upSword.rack) ?? selectedRack)
         : selectedRack;
+      if (tab === 'compose') {
+        // Compose-Stack (Immich, 2026-12-05): die Armory laedt die Compose-Datei
+        // selbst aus dem Release des Racks. Deshalb geht hier NUR der Typ mit -
+        // Pfad, Repo und Dateiname kommen ausschliesslich vom Server aus dem
+        // Rack. Wuerde das Frontend sie mitschicken, koennte es sie auch
+        // aendern; dann waere der Zielpfad nicht mehr die Entscheidung des
+        // Servers, sondern die des Browsers.
+        if (!rack) throw new Error('Bitte zuerst ein Rack auswählen.');
+        if (rack.kind !== 'compose') throw new Error('Das gewählte Rack ist kein Compose-Stack.');
+        return { type: 'compose' };
+      }
       if (tab === 'github') {
         // GitHub-Rack (z.B. TeamSpeak 6): Repo und Dateiname stehen im Rack,
         // das Panel muss sie nur mitschicken. Der Server prueft sie erneut -
@@ -2979,6 +3024,12 @@ function arsenalLabel(id) {
       // docker (2026-11-26): ein Stack mit gepinntem Image. Die Quelle ist das
       // Image selbst, kein hochgeladenes Archiv - deshalb ein eigener Tab.
       docker: 'docker',
+      // compose (2026-12-05, Immich): eigener Tab. NICHT 'docker' - der
+      // Docker-Tab ist das Image-Update eines laufenden Stacks, der
+      // Compose-Tab legt einen neuen an. Ohne diesen Eintrag haette der
+      // Install-Dialog fuer Immich gar keinen passenden Tab gefunden
+      // (METHOD_TO_TAB[undefined] -> Rueckfall auf die volle Leiste).
+      compose: 'compose',
     };
 
     // Tab-Leiste an das gewaehlte Rack anpassen: nur der erlaubte Tab ist
@@ -3008,6 +3059,9 @@ function arsenalLabel(id) {
       if (kind === 'docker') return [ARCHIVE_TAB, 'docker'];
       if (!rack) return ['cf', 'zip', 'upload', 'steam'];
       const primary = METHOD_TO_TAB[rack.installMethod] ?? null;
+      // Compose-Stack: nur SEIN Tab. Zip/Archiv ist hier sinnlos - es gibt
+      // nichts hochzuladen, die Compose kommt aus dem Release.
+      if (primary === 'compose') return ['compose'];
       if (!primary) return ['cf', 'zip', 'upload', 'steam'];
       if (primary === ARCHIVE_TAB) return [ARCHIVE_TAB];
       return [primary, ARCHIVE_TAB];
@@ -3044,7 +3098,12 @@ function arsenalLabel(id) {
     // zeigten beide Stellen "undefined" (live belegt 2026-11-07). Zwei
     // getrennte Stellen waeren beim naechsten Feld wieder auseinandergelaufen.
     function rackKindBadge(r) {
-      const text = r.kind === 'service' ? 'Dienst' : (r.game ?? 'Spiel');
+      // 'compose' (2026-12-05): ein Stack, den die Armory installiert - also
+      // mehr als ein reiner "Dienst", aber kein Spiel. Ohne diesen Zweig
+      // zeigte die Karte "Spiel", weil `game` fehlt.
+      const text = r.kind === 'service' ? 'Dienst'
+        : r.kind === 'compose' ? 'Dienst (Stack)'
+        : (r.game ?? 'Spiel');
       return '<span class="badge">' + esc(text) + '</span>';
     }
 
@@ -3054,6 +3113,13 @@ function arsenalLabel(id) {
     function rackMetaLine(r) {
       const teile = [r.description ?? ''];
       if (r.kind === 'service') {
+        const p = r.ports && typeof r.ports === 'object' ? Object.values(r.ports)[0] : null;
+        if (p) teile.push('Port ' + p);
+      } else if (r.kind === 'compose') {
+        // Ein Compose-Rack HAT eine Methode und eine Wurzel - anders als ein
+        // reiner Dienst. Beides gehoert in die Zeile, plus der Port.
+        if (r.installMethod) teile.push(r.installMethod);
+        if (r.defaultRoot) teile.push(r.defaultRoot);
         const p = r.ports && typeof r.ports === 'object' ? Object.values(r.ports)[0] : null;
         if (p) teile.push('Port ' + p);
       } else {
@@ -3089,7 +3155,14 @@ function arsenalLabel(id) {
       const rootEl = document.getElementById('nrRoot');
       if (rootEl) rootEl.value = rack.defaultRoot ?? '';
       const portEl = document.getElementById('nrPort');
-      if (portEl && !portEl.value && rack.ports && rack.ports.game) portEl.value = rack.ports.game;
+      // Compose-Stack (2026-12-05): der Port steht bei einem Dienst-/Compose-
+      // Rack unter `web`, nicht unter `game`. Ohne den zweiten Blick blieb das
+      // Feld leer und die Installation scheiterte an "Port muss 1024-65535
+      // sein" - obwohl das Rack den Port kennt.
+      if (portEl && !portEl.value && rack.ports) {
+        const p = rack.ports.game ?? rack.ports.web;
+        if (p) portEl.value = p;
+      }
       const eulaWrap = document.getElementById('nrEulaWrap');
       if (eulaWrap) eulaWrap.style.display = rack.game === 'minecraft' ? 'flex' : 'none';
     }
@@ -3249,7 +3322,12 @@ function groupRacks(list) {
   const byKey = {};
   const dienste = [];
   for (const r of list) {
-    if (r.kind === 'service') { dienste.push(r); continue; }
+    // 'compose' (2026-12-05, Immich) gehoert zu den Diensten, nicht zu den
+    // Spielen: ein Compose-Rack hat kein `game`-Feld. Ohne diesen Zweig fiel
+    // es in die Spiel-Gruppe und erschien dort unter dem rohen Schluessel
+    // "andere" - also genau der Fehler, den die GAME_LABELS-Zeile daneben
+    // schon einmal beschreibt.
+    if (r.kind === 'service' || r.kind === 'compose') { dienste.push(r); continue; }
     const key = r.game ?? 'andere';
     (byKey[key] ??= []).push(r);
   }
@@ -3293,6 +3371,7 @@ function renderSidebar() {
     html += '<div class="rack-group">' + esc(group.label) + '</div>';
     for (const r of group.racks) {
       const icon = r.kind === 'service' ? '🧩'
+        : r.kind === 'compose' ? '📦'
         : r.icon === 'minecraft' ? '🟩' : (r.game === '7d2d' ? '🧟' : '🎮');
       // Filter-Button und Entfernen-Button sind GETRENNT - ein X im Button
       // waere nur auf 20px treffbar und wuerde sonst den Filter ausloesen.
@@ -3414,7 +3493,7 @@ function renderRackManage() {
     return '<div class="rack-manage-row">'
       + '<div class="rm-name"><b>' + esc(r.name) + '</b>'
       + '<span class="si-meta">' + esc(r.id) + ' \u00b7 '
-      + esc(r.kind === 'service' ? 'Dienst' : r.game) + ' \u00b7 '
+      + esc(r.kind === 'service' ? 'Dienst' : r.kind === 'compose' ? 'Dienst (Stack)' : r.game) + ' \u00b7 '
       + esc(r.kind === 'service' ? 'Port ' + (r.ports?.web ?? '-') : r.installMethod)
       + ' \u00b7 ' + used + ' Server</span></div>'
       + (canSidebar
@@ -4250,6 +4329,21 @@ function waehleAdoptKandidat(k) {
 // --- Pruefen ---
 
 function adoptEingabe() {
+  const dienste = adoptKandidat && Array.isArray(adoptKandidat.dienste)
+    ? adoptKandidat.dienste.filter(Boolean) : [];
+
+  // 2026-12-05: `logs` wurde hier NIE mitgeschickt. Folge: pruefeLogquelle
+  // fand `kandidat.logs === undefined` und meldete "keine Log-Quelle bekannt" -
+  // bei JEDEM Kandidaten. Damit blieb "Uebernehmen" dauerhaft deaktiviert,
+  // ohne dass ein Mensch den Grund sehen konnte.
+  //
+  // Ein Docker-Stack loggt ueber den ersten Dienst; das ist der, der als
+  // Server-Container zuerst im Stack steht (immich-server, nc-app, ...).
+  // Ohne Dienst keine Log-Quelle - dann bleibt die Pruefung rot, mit Grund.
+  const logs = dienste.length > 0
+    ? { type: 'docker', service: dienste[0] }
+    : undefined;
+
   return {
     kandidat: adoptKandidat,
     id: document.getElementById('adoptId').value.trim(),
@@ -4257,6 +4351,7 @@ function adoptEingabe() {
     name: document.getElementById('adoptId').value.trim(),
     port: Number(document.getElementById('adoptPort').value),
     arbeitsVerzeichnis: document.getElementById('adoptVerz').value.trim(),
+    logs,
   };
 }
 

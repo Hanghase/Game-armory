@@ -906,6 +906,69 @@ export async function telnetSpieler(swordId, { run = execFileAsync } = {}) {
   }
 }
 
+// --- TeamSpeak 6: Spielerzahl ueber ServerQuery -----------------------------
+// TS6 hat kein RCON und kein "list". Die Nutzerliste heisst "clientlist" und
+// liefert EINE Zeile pro Client:
+//   cid=1 clid=16 client_database_id=1 client_nickname=serveradmin client_type=1
+//   cid=3 clid=1 client_database_id=13 client_nickname=Teutates11 client_type=0
+//
+// client_type=1 ist der Query-Client SELBST (der gerade fragt), 0 ist ein
+// echter Nutzer. Wer blind die Zeilen zaehlt, zaehlt sich immer mit - dann
+// steht "1" da, wenn der Server leer ist. Deshalb NUR client_type=0.
+//
+// Ein "max" gibt es bei TS6 NICHT: "serverinfo" liefert kein
+// virtualserver_maxclients (nur reserved_slots=0), und tsserver.yaml traegt
+// keinen max_clients-Schluessel. Also count ohne max - die Karte zeigt dann
+// die reine Zahl ohne Ampel, genau wie bei 7d2d. Keinen Nenner erfinden.
+//
+// Der Nickname ist das einzige Feld, das Leerzeichen enthalten kann. In der
+// Anfrage-Antwort bleibt er damit das LETZTE Feld einer Zeile. Deshalb wird
+// per Regex gelesen (key= bis zum naechsten " key=") statt per split(' ').
+export function parseTs6Clientlist(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return { online: [], count: null, max: null, raw: '' };
+
+  // Keine verwertbaren Zeilen (Server antwortet etwas anderes) -> count null,
+  // NICHT 0. Der Unterschied "0 Nutzer" vs "Antwort unlesbar" muss bleiben.
+  if (!/client_type=/i.test(text)) return { online: [], count: null, max: null, raw: text };
+
+  const online = [];
+  for (const zeile of text.split(/\r?\n/)) {
+    if (!zeile.trim()) continue;
+    const typ = zeile.match(/(?:^|\s)client_type=(\d+)/i);
+    if (!typ || typ[1] !== '0') continue;   // Query-Client (1) raus
+    // Nickname bis zum letzten " client_type=" - das Feld folgt in der
+    // TS6-Antwort immer danach. Fallback: bis Zeilenende.
+    const nick = zeile.match(/(?:^|\s)client_nickname=([\s\S]*?)\s+client_type=\d+\s*$/i)
+      || zeile.match(/(?:^|\s)client_nickname=([\s\S]*)$/i);
+    online.push(nick ? nick[1].trim().replace(/\\s/g, ' ') : '');
+  }
+  return { online, count: online.length, max: null, raw: text };
+}
+
+export async function ts6Spieler(swordId, { run = execFileAsync } = {}) {
+  const id = String(swordId ?? '').trim();
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+    return { ok: false, error: 'Ungültige Server-ID', code: 2 };
+  }
+
+  try {
+    const { stdout } = await run('sudo', ['-n', TS6_CTL, 'send', id, 'clientlist']);
+    return { ok: true, ...parseTs6Clientlist(stdout) };
+  } catch (err) {
+    const stderr = String(err.stderr ?? '').trim();
+    const code = typeof err.code === 'number' ? err.code : null;
+    const meldung = stderr || err.message;
+    if (/Verbindung fehlgeschlagen|ECONNREFUSED|fetch failed|bad port|Zeitüberschreitung|Zeitueberschreitung/i.test(meldung)) {
+      return { ok: false, error: 'Server nicht erreichbar (ServerQuery) – läuft er?', code };
+    }
+    if (/invalid api key|invalid apikey/i.test(meldung)) {
+      return { ok: false, error: 'ServerQuery-API-Key ungültig oder abgelaufen', code };
+    }
+    return { ok: false, error: meldung, code };
+  }
+}
+
 // --- TeamSpeak 6: ServerQuery -----------------------------------------------
 // TeamSpeak kennt kein RCON. Die Schnittstelle heisst ServerQuery und laeuft
 // in TS6 ausschliesslich ueber HTTP (JSON) oder SSH. Hier: HTTP auf

@@ -29,7 +29,7 @@ const REQUIRED_FIELDS = ['id', 'name', 'control'];
 
 const KNOWN_FIELDS = [
   '$schema', 'id', 'rack', 'name', 'game', 'port', 'protocol', 'control',
-  'logs', 'rcon', 'telnet', 'update', 'tier', 'licenseRequired',
+  'logs', 'rcon', 'query', 'telnet', 'update', 'tier', 'licenseRequired',
   'javaRequired', 'javaInstalled', 'javaWarning', 'description', 'configFile',
   'installedVersion', 'installedVersionSource', 'installedVersionAt', 'installedVersionBy',
   // Ergebnis der Versions-Gegenprobe (2026-10-18): was ist laut Quelle die

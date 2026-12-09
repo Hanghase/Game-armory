@@ -126,6 +126,8 @@ const quelltext = rest.slice(0, ende + '\n    }'.length);
 // eslint-disable-next-line no-new-func
 const playerColor = new Function(quelltext + '\nreturn playerColor;')();
 
+// Ampel (Felix, 2026-11-11, wieder aktiv seit 2026-12-09): mit Maximum nach
+// Auslastung. Grenze genau bei max/2: 10/20 ist NICHT "unter der Haelfte".
 test('playerColor: unter der Haelfte ist gruen', () => {
   assert.equal(playerColor(0, 20), 'p-low');
   assert.equal(playerColor(1, 20), 'p-low');
@@ -133,7 +135,6 @@ test('playerColor: unter der Haelfte ist gruen', () => {
 });
 
 test('playerColor: GENAU die Haelfte ist gelb, nicht gruen', () => {
-  // 10 von 20 ist nicht mehr "unter der Haelfte".
   assert.equal(playerColor(10, 20), 'p-mid');
 });
 
@@ -146,31 +147,47 @@ test('playerColor: voll ist rot', () => {
   assert.equal(playerColor(20, 20), 'p-full');
 });
 
+test('playerColor: ueber max (Config gesenkt) ist rot, kein Absturz', () => {
+  assert.equal(playerColor(22, 20), 'p-full');
+});
+
 test('playerColor: andere Maximalwerte rechnen mit', () => {
   assert.equal(playerColor(49, 100), 'p-low');
   assert.equal(playerColor(50, 100), 'p-mid');
   assert.equal(playerColor(99, 100), 'p-mid');
   assert.equal(playerColor(100, 100), 'p-full');
-  // 4 Slots: 2/4 ist die Haelfte -> gelb, 1/4 gruen, 4/4 rot
   assert.equal(playerColor(1, 4), 'p-low');
   assert.equal(playerColor(2, 4), 'p-mid');
   assert.equal(playerColor(4, 4), 'p-full');
 });
 
+// TeamSpeak 6 (Felix, 2026-12-09): die Max-Zahl steht in der Config des
+// virtuellen Servers, nicht bei uns. Deshalb keine geratene Ampel - die Zahl
+// ist einheitlich gruen, egal wie voll der Server ist.
+test('playerColor: TeamSpeak (via query) ist immer gruen', () => {
+  // Auch dann, wenn doch mal ein max mitkommt: die TS6-Regel gilt vorrangig.
+  assert.equal(playerColor(0, null, 'query'), 'p-low');
+  assert.equal(playerColor(1, null, 'query'), 'p-low');
+  assert.equal(playerColor(32, null, 'query'), 'p-low');
+  assert.equal(playerColor(999, null, 'query'), 'p-low');
+  assert.equal(playerColor(50, 50, 'query'), 'p-low', 'TS6 nie rot, auch mit max');
+  assert.equal(playerColor(null, null, 'query'), null, 'unlesbar bleibt farblos');
+});
+
+test('playerColor: ohne max und ohne query (7d2d) bleibt gruen', () => {
+  assert.equal(playerColor(0, null, 'telnet'), 'p-low');
+  assert.equal(playerColor(2, null, 'telnet'), 'p-low');
+  assert.equal(playerColor(7, 0, 'rcOn'), 'p-low');
+});
+
 test('playerColor: unbekannt ergibt KEINE Farbe', () => {
   // Lieber keine Farbe als eine geratene Auslastung.
-  assert.equal(playerColor(null, 20), null);
-  assert.equal(playerColor(5, null), null);
-  assert.equal(playerColor(5, 0), null);
+  assert.equal(playerColor(null, 20), null, 'unbekannte Anzahl ist keine Farbe wert');
   assert.equal(playerColor(undefined, undefined), null);
   assert.equal(playerColor('x', 'y'), null);
 });
 
-test('playerColor: ueber max (z.B. nach Config-Aenderung) ist rot', () => {
-  // Kann passieren, wenn max in der Config gesenkt wurde, waehrend Spieler
-  // drauf waren. Nicht abstuerzen, sondern als "voll" behandeln.
-  assert.equal(playerColor(22, 20), 'p-full');
-});
+
 
 // --- 7 Days to Die (Telnet, seit 2026-11-11) ---------------------------------
 //
@@ -259,4 +276,143 @@ test('telnetSpieler: Helfer-Meldung wird durchgereicht', async () => {
   const r = await telnetSpieler('7d2d', { run: async () => { throw err; } });
   assert.equal(r.ok, false);
   assert.match(r.error, /Passwort/);
+});
+
+// --- TeamSpeak 6 (ServerQuery, seit 2026-12-09) ------------------------------
+//
+// TS6 hat kein RCON. Die Nutzerliste ist "clientlist". Der Query-Client selbst
+// steht in DERSELBEN Antwort mit client_type=1 - wer die Zeilen blind zaehlt,
+// zeigt auf einem leeren Server "1". Genau diese Falle ist der Kern der Tests.
+
+import { parseTs6Clientlist, ts6Spieler } from '../app/control.js';
+
+const TS6_LEER = 'cid=1 clid=16 client_database_id=1 client_nickname=serveradmin client_type=1';
+
+test('parseTs6Clientlist: leerer Server zaehlt 0, nicht 1', () => {
+  // Woertlich so vom laufenden Server gekommen (nur der Query-Client).
+  const r = parseTs6Clientlist(TS6_LEER);
+  assert.equal(r.count, 0, 'der Query-Client selbst darf NICHT mitzaehlen');
+  assert.deepEqual(r.online, []);
+});
+
+test('parseTs6Clientlist: echte Nutzer werden gezaehlt, Query-Client nicht', () => {
+  const r = parseTs6Clientlist([
+    'cid=1 clid=16 client_database_id=1 client_nickname=serveradmin client_type=1',
+    'cid=3 clid=1 client_database_id=13 client_nickname=Teutates11 client_type=0',
+    'cid=3 clid=5 client_database_id=14 client_nickname=Alex client_type=0',
+  ].join('\n'));
+  assert.equal(r.count, 2);
+  assert.deepEqual(r.online, ['Teutates11', 'Alex']);
+});
+
+test('parseTs6Clientlist: Nickname mit Leerzeichen bleibt ganz', () => {
+  // Der Nickname ist das einzige Feld mit Leerzeichen und steht VOR
+  // client_type. Wer per split(' ') liest, haengt "client_type=0" an den Namen.
+  const r = parseTs6Clientlist(
+    'cid=3 clid=2 client_database_id=14 client_nickname=Anna Lustig client_type=0',
+  );
+  assert.equal(r.count, 1);
+  assert.deepEqual(r.online, ['Anna Lustig']);
+});
+
+test('parseTs6Clientlist: max ist bei TS6 immer null (kein Nenner erfinden)', () => {
+  const r = parseTs6Clientlist('cid=3 clid=2 client_nickname=Alex client_type=0');
+  assert.equal(r.max, null);
+  // Ohne max liefert playerColor() keine Ampel - die Karte zeigt die Zahl pur.
+});
+
+test('parseTs6Clientlist: unlesbare Antwort ergibt NULL, nicht 0', () => {
+  // "0 Nutzer" und "weiss ich nicht" muessen unterscheidbar bleiben.
+  const r = parseTs6Clientlist('{"status":{"code":1538,"message":"invalid parameter"}}');
+  assert.equal(r.count, null);
+  assert.equal(r.max, null);
+});
+
+test('parseTs6Clientlist: leerer String / null stuerzt nicht ab', () => {
+  assert.equal(parseTs6Clientlist('').count, null);
+  assert.equal(parseTs6Clientlist(null).count, null);
+  assert.equal(parseTs6Clientlist(undefined).count, null);
+});
+
+test('ts6Spieler: ruft den TS6-Helfer mit clientlist, nicht die Konsole', async () => {
+  const r = await ts6Spieler('teamspeak6', {
+    run: async (cmd, args) => {
+      assert.equal(cmd, 'sudo');
+      assert.deepEqual(args, ['-n', '/usr/local/bin/armory-ts6-ctl', 'send', 'teamspeak6', 'clientlist']);
+      return { stdout: TS6_LEER + '\n' };
+    },
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.count, 0);
+});
+
+test('ts6Spieler: ungueltige ID wird abgelehnt, ohne sudo', async () => {
+  let gerufen = false;
+  const r = await ts6Spieler('../etc/passwd', {
+    run: async () => { gerufen = true; return { stdout: '' }; },
+  });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /Ungültige Server-ID/);
+  assert.equal(gerufen, false);
+});
+
+test('ts6Spieler: Server aus ergibt klare Meldung', async () => {
+  const err = new Error('Command failed');
+  err.stderr = '[ts6-query] Verbindung fehlgeschlagen (127.0.0.1:10080)';
+  err.code = 4;
+  const r = await ts6Spieler('teamspeak6', { run: async () => { throw err; } });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /nicht erreichbar \(ServerQuery\)/);
+});
+
+test('ts6Spieler: ungueltiger Key wird benannt', async () => {
+  const err = new Error('Command failed');
+  err.stderr = 'ServerQuery antwortete 5122 invalid api key';
+  err.code = 5;
+  const r = await ts6Spieler('teamspeak6', { run: async () => { throw err; } });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /API-Key/);
+});
+
+// --- Beschriftung der Zahl auf der Karte (2026-12-09) ------------------------
+//
+// Felix wollte "1 User" statt "1" bei TeamSpeak. Die Beschriftung steht im
+// Browser-Teil; der Test schneidet sie heraus, statt eine Kopie zu pflegen.
+// Mit Maximum bleibt es "3/20" (Minecraft), ohne Maximum bei query "3 User".
+const startPlayerLabel = appJs.indexOf('function playerLabel(');
+assert.notEqual(startPlayerLabel, -1, 'playerLabel() muss in public/app.js stehen');
+const restLabel = appJs.slice(startPlayerLabel);
+const endeLabel = restLabel.search(/\n    \}\n/);
+assert.notEqual(endeLabel, -1, 'playerLabel() Ende nicht gefunden');
+// eslint-disable-next-line no-new-func
+const playerLabel = new Function(restLabel.slice(0, endeLabel + '\n    }'.length) + '\nreturn playerLabel;')();
+
+test('playerLabel: TS6 ohne max -> "1 User"', () => {
+  assert.equal(playerLabel({ count: 1, max: null, via: 'query' }), '1 User');
+  assert.equal(playerLabel({ count: 0, max: null, via: 'query' }), '0 User');
+  assert.equal(playerLabel({ count: 3, max: null, via: 'query' }), '3 User');
+});
+
+test('playerLabel: Minecraft mit max bleibt "1/20"', () => {
+  assert.equal(playerLabel({ count: 1, max: 20, via: 'rcon' }), '1/20');
+});
+
+test('playerLabel: 7d2d ohne max und ohne query bleibt reine Zahl', () => {
+  assert.equal(playerLabel({ count: 2, max: null, via: 'telnet' }), '2');
+});
+
+// --- Der Aufrufer (2026-12-09) ----------------------------------------------
+//
+// playerColor() zu testen beweist nicht, dass die Karte die TS6-Regel nutzt:
+// ohne `data.via` faellt der Aufruf in den Ampel-Zweig, und alle Tests oben
+// bleiben gruen. Genau diese Luecke hat die Mutationsprobe gezeigt.
+test('refreshPlayers reicht via an playerColor durch', () => {
+  const i = appJs.indexOf('async function refreshPlayers(');
+  assert.notEqual(i, -1, 'refreshPlayers() muss in public/app.js stehen');
+  const rest = appJs.slice(i);
+  const ende = rest.indexOf('\n    function fmtSince(');
+  assert.notEqual(ende, -1, 'Ende von refreshPlayers() nicht gefunden');
+  const rumpf = rest.slice(0, ende);
+  assert.match(rumpf, /playerColor\(\s*data\.count\s*,\s*data\.max\s*,\s*data\.via\s*\)/,
+    'playerColor() muss data.via als drittes Argument bekommen');
 });

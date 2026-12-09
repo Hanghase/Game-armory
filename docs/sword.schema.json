@@ -221,6 +221,33 @@
         }
       }
     },
+    "query": {
+      "type": "object",
+      "description": "ServerQuery-Zugang (TeamSpeak 6). Ersetzt RCON: TS6 kennt nur HTTP/SSH, kein RCON und kein Raw-Telnet. Wird fuer die Spielerzahl (clientlist, client_type=0) und die Konsole verwendet.",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "port"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "Hostname oder IP der ServerQuery, z.B. \"127.0.0.1\". Erreichbar nur ueber den Helfer armory-ts6-ctl.",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "description": "HTTP-Query-Port, bei TS6 standardmaessig 10080.",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "serverId": {
+          "type": "string",
+          "description": "ID des virtuellen Servers, z.B. \"1\".",
+          "minLength": 1
+        }
+      }
+    },
     "update": {
       "type": "object",
       "description": "Verhalten beim Aktualisieren des Server-Packs.",
