@@ -82,7 +82,8 @@
         "steamcmd",
         "zip",
         "upload",
-        "github"
+        "github",
+        "compose"
       ]
     },
     "defaultRoot": {
@@ -185,6 +186,42 @@
             "null"
           ],
           "description": "Direkte Download-URL des Server-Archivs (bei installMethod 'url')."
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "GitHub-Repo \"owner/name\" (nur bei source.type \"compose\"). Aus ihm wird das neueste Release geholt.",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        },
+        "composeAsset": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Dateiname der Compose-Datei im Release (Standard: docker-compose.yml)."
+        },
+        "envAsset": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Dateiname der .env-Vorlage im Release (Standard: example.env)."
+        },
+        "versionPattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Regex, die ein gueltiges Release-Tag beschreibt (z.B. \"^v?[0-9]+\\\\.[0-9]+\\\\.[0-9]+$\")."
+        },
+        "image": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Container-Image, falls die Vorlage auf ein festes Image zeigt statt auf ein Repo."
         }
       }
     },
@@ -238,10 +275,11 @@
       "type": "string",
       "enum": [
         "game",
-        "service"
+        "service",
+        "compose"
       ],
       "default": "game",
-      "description": "Art des Racks: \"game\" installiert ein Spiel, \"service\" verwaltet einen bereits laufenden Dienst (z.B. Nextcloud im Docker-Stack). Fehlt das Feld, gilt \"game\" - alle Bestands-Racks bleiben gueltig."
+      "description": "Art des Racks: \"game\" installiert ein Spiel, \"service\" verwaltet einen bereits laufenden Dienst (z.B. Nextcloud im Docker-Stack), \"compose\" legt einen neuen Compose-Stack aus einem GitHub-Release an. Fehlt das Feld, gilt \"game\"."
     }
   }
 }

@@ -48,6 +48,7 @@ import { setPendingRestart, clearPendingRestart } from './pendingRestart.js';
 import { getVersion } from './version.js';
 import { getRecentErrors, getErrorById, countErrors } from './errorLog.js';
 import { getRightsStatus, recheckRights } from './systemRights.js';
+import { umgebungFuerPanel, gueltigeDomain } from './envCheck.js';
 import { getSelfUpdateState, runSelfUpdateCheck } from './selfUpdateCheck.js';
 import { getSelfUpdateStatus, listSelfUpdateTags, dryRunSelfUpdate, applySelfUpdate, getLastSelfUpdateResult } from './selfUpdate.js';
 import {
@@ -710,6 +711,27 @@ installRouter.get('/system/rights', requirePerm('settings.read'), (req, res) => 
 // Start: Rechte aendern sich nur durch Handarbeit an der sudoers-Datei.
 installRouter.post('/system/rights/recheck', requirePerm('settings.read'), async (req, res) => {
   res.json(await recheckRights());
+});
+
+// Hosting-Umgebung (2026-12-13): Wer haelt Domain, Proxy, Zertifikat?
+//
+// Nur LESEN - dig, `plesk version`, Verzeichnispruefungen. Keine Aenderung am
+// System, deshalb braucht diese Route keine Sandbox-Ausnahme und kein sudo.
+//
+// Warum es sie gibt: auf diesem Host laeuft der Plesk-DNS mit einer eigenen
+// Zone, aber autoritativ im Netz ist IONOS (ns1037.ui-dns.de, Serial von
+// 2017). Ein `plesk bin dns -a` meldet Erfolg und wirkt nicht. Wer eine
+// Subdomain-Automatik baut, ohne das zu unterscheiden, baut eine Automatik,
+// die luegt. Das Panel soll das VOR dem Klick sagen.
+//
+// `?domain=` ist optional: ohne Domain wird der DNS-Teil uebersprungen und nur
+// Plesk/Proxy/TLS erkannt (kein dig-Aufruf auf einen geratenen Namen).
+installRouter.get('/system/umgebung', requirePerm('settings.read'), async (req, res) => {
+  const domain = typeof req.query.domain === 'string' ? req.query.domain.trim() : null;
+  if (domain !== null && !gueltigeDomain(domain)) {
+    return res.status(400).json({ error: `Ungültiger Domainname: ${JSON.stringify(domain)}` });
+  }
+  res.json(await umgebungFuerPanel({ domain }));
 });
 
 // Rechte an den Schreibzugriff auf Einstellungen:

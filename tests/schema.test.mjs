@@ -110,7 +110,12 @@ const ERWARTETE_ENUMS = {
   game: ['minecraft', '7d2d', 'teamspeak3', 'teamspeak6', 'satisfactory'],
   loader: ['vanilla', 'neoforge', 'forge', 'fabric', 'quilt', 'paper', 'spigot', 'purpur', 'native'],
   tier: ['free', 'premium'],
-  installMethod: ['curseforge', 'steamcmd', 'zip', 'upload', 'github'],
+  // 'compose' kam am 2026-12-05 mit dem Immich-Commit in app/racks.js, der
+  // Test wurde damals NICHT mitgezogen - die Suite war vier Tests rot, ohne
+  // dass es jemandem auffiel (nachgemessen: bei e67fa78 737/741).
+  // 'docker' bleibt draussen: es braucht keine Quelle (Uebernahme, kein
+  // Download), und genau das prueft der Test darunter.
+  installMethod: ['curseforge', 'steamcmd', 'zip', 'upload', 'github', 'compose'],
   eula: ['required', 'none'],
 };
 

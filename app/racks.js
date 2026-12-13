@@ -194,7 +194,11 @@ function validateRack(rack, filename, warnings) {
   // Erlaubte Install-Wurzeln. '/opt' selbst ist zulaessig (dann ist der
   // Zielordner /opt/<id>), ebenso tiefere Pfade wie '/opt/minecraft'.
   const ALLOWED_ROOTS = ['/opt'];
-  if (kind === 'game') {
+  // Auch fuer 'compose' (2026-12-13): der Installer legt dort einen Ordner an
+  // und der Helfer schreibt dafuer eine Sandbox-Ausnahme. Ein Pfad ausserhalb
+  // von /opt wuerde vom installer.js ohnehin abgelehnt - aber dann erst nach
+  // der Release-Abfrage. Hier ist der richtige Ort fuer die Absage.
+  if (kind === 'game' || kind === 'compose') {
     if (typeof rack.defaultRoot !== 'string' || !ROOT_RE.test(rack.defaultRoot) || rack.defaultRoot.includes('..')) {
       fail(filename, `defaultRoot ungültig: ${JSON.stringify(rack.defaultRoot)}`);
     }
@@ -274,6 +278,36 @@ function validateRack(rack, filename, warnings) {
   }
 
   } // Ende source (nur kind === 'game')
+
+  // 7b) source bei Compose-Racks (2026-12-13, Vaultwarden).
+  //     Der Installer holt Compose-Datei und .env aus einem GitHub-Release
+  //     (installer.js:1800) und bricht ab, wenn source.repo fehlt. Ohne diese
+  //     Pruefung waere ein Compose-Rack mit kaputtem repo erst NACH dem
+  //     Anlegen des Zielordners aufgefallen.
+  if (kind === 'compose') {
+    const src = rack.source;
+    if (src === null || typeof src !== 'object' || Array.isArray(src)) {
+      fail(filename, 'source muss ein Objekt sein');
+    }
+    if (src.type !== 'compose') {
+      fail(filename, `Compose-Rack verlangt source.type "compose" (ist: ${JSON.stringify(src.type)})`);
+    }
+    const repo = src.repo;
+    if (typeof repo !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+      fail(filename, `source.repo muss "owner/repo" sein (ist: ${JSON.stringify(repo)})`);
+    }
+    if (rack.installMethod !== 'compose') {
+      fail(filename, `Compose-Rack verlangt installMethod "compose" (ist: ${JSON.stringify(rack.installMethod)})`);
+    }
+    for (const f of ['composeAsset', 'envAsset']) {
+      if (src[f] !== undefined && src[f] !== null) {
+        if (typeof src[f] !== 'string' || src[f].includes('/') || src[f].includes('..')) {
+          fail(filename, `source.${f} muss ein Dateiname ohne Pfad sein`);
+        }
+      }
+    }
+    // defaultRoot ist fuer Compose-Racks bereits oben geprueft (Schritt 4).
+  }
 
   // 8) javaRequired (nur Spiel-Racks - ein Dienst hat kein Java)
   if (kind === 'game' && rack.javaRequired !== undefined && rack.javaRequired !== null && !Number.isInteger(rack.javaRequired)) {
