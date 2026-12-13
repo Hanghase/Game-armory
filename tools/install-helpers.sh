@@ -24,6 +24,16 @@ HELPERS=(
   # Beim Neuaufsetzen waere er stillschweigend verschwunden, und jede
   # steamcmd-Installation haette mit "Root nicht erlaubt" abgebrochen.
   armory-steam-helper
+  # 2026-12-13: armory-docker-update und armory-docker-ctl fehlten in dieser
+  # Liste, obwohl /usr/local/bin beide hat. Ein Neuaufsetzen haette sie
+  # stillschweigend nicht mitgebracht - dieselbe Falle wie bei
+  # armory-steam-helper am 2026-11-02 (damals NUR als Laufzeitdatei vorhanden).
+  # Geprueft: alle Helfer in /usr/local/bin stehen jetzt hier drin.
+  armory-docker-ctl
+  armory-rcon-ctl
+  armory-telnet-ctl
+  armory-ts6-ctl
+  armory-docker-update
 )
 
 if [[ "$(id -u)" -ne 0 ]]; then

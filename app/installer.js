@@ -239,6 +239,38 @@ async function systemWriteService(name, content) {
   return join(SYSTEMD_DIR, name);
 }
 
+/**
+ * Traegt ein Verzeichnis als ReadWritePaths-Ausnahme der Armory-Unit ein.
+ *
+ * WARUM DAS NOETIG IST (2026-12-13): game-armory.service laeuft mit
+ * ProtectSystem=strict. Alles ausserhalb der eingetragenen ReadWritePaths ist
+ * damit read-only - auch fuer den Docker-Update-Helfer, denn `sudo` erbt die
+ * Sandbox des Aufrufers. Ein Compose-Stack ausserhalb der Liste konnte sein
+ * eigenes Update nicht fahren ("Read-only file system" in der Schreibprobe),
+ * obwohl das Verzeichnis auf dem Host rw liegt.
+ *
+ * WARUM ES NICHT FEST IN DER UNIT STEHT: bei einem fremden Kunden liegt der
+ * Stack nicht unter /opt/nextcloud. Ein fest eingetragener Pfad waere dort
+ * falsch. ReadWritePaths verlangt ausserdem, dass der Pfad EXISTIERT - fehlt
+ * er, startet die Unit mit 226/NAMESPACE gar nicht mehr. Deshalb ein Drop-in
+ * genau fuer das Verzeichnis, das auf diesem System wirklich benutzt wird.
+ *
+ * @param {string} dir  absolutes Verzeichnis, unter /opt oder /srv
+ * @returns {Promise<{ok: boolean, output?: string, error?: string}>}
+ */
+async function sandboxRw(dir) {
+  if (typeof dir !== 'string' || !dir.startsWith('/')) {
+    return { ok: false, error: `sandbox-rw: Pfad muss absolut sein (${JSON.stringify(dir)})` };
+  }
+  if (dir.includes('..')) {
+    return { ok: false, error: 'sandbox-rw: Pfad enthält ".."' };
+  }
+  if (!(dir.startsWith('/opt/') || dir.startsWith('/srv/'))) {
+    return { ok: false, error: `sandbox-rw: Verzeichnis muss unter /opt oder /srv liegen (${dir})` };
+  }
+  return runCmd('sudo', ['-n', INSTALL_HELPER, 'sandbox-rw', 'game-armory.service', dir]);
+}
+
 async function pathExists(p) {
   try { await access(p); return true; } catch { return false; }
 }
@@ -1824,6 +1856,11 @@ export async function installFromCompose(
   await mkdir(workDir, { recursive: true });
   await writeFile(join(workDir, 'docker-compose.yml'), composeText, 'utf8');
 
+  // 4a) .env ZUERST: das DB-Passwort braucht keine Sandbox und ist das
+  //     einzige Stueck, dessen Verlust nicht reparierbar waere (ein zweiter
+  //     Lauf bricht an "Zielordner existiert" ab). Erst danach die
+  //     Sandbox-Ausnahme einholen.
+
   // .env: Passwort zufaellig, NIE vom Aufrufer. Nur A-Za-z0-9, weil das
   // Postgres-Passwort sonst beim URL-Bau bricht (Vorgabe der Vorlage selbst).
   const dbPassword = randomBytes(24).toString('base64').replace(/[^A-Za-z0-9]/g, '').slice(0, 28);
@@ -1836,6 +1873,24 @@ export async function installFromCompose(
   if (!/^DB_PASSWORD=/m.test(env)) env += `\nDB_PASSWORD=${dbPassword}\n`;
   if (!/^IMMICH_VERSION=/m.test(env)) env += `\nIMMICH_VERSION=${version}\n`;
   await writeFile(join(workDir, '.env'), env, { encoding: 'utf8', mode: 0o600 });
+
+  // 4b) Sandbox-Ausnahme fuer dieses Verzeichnis (2026-12-13).
+  //     Ohne sie kann der Update-Helfer den Stack spaeter nicht aktualisieren:
+  //     die Armory laeuft mit ProtectSystem=strict und darf ausserhalb ihrer
+  //     ReadWritePaths nicht schreiben - /opt/nextcloud ist so aufgefallen.
+  //     Bewusst NACH dem mkdir (ReadWritePaths verlangt ein existierendes
+  //     Verzeichnis) und NACH der .env (deren Inhalt ist nicht wiederholbar).
+  //     Ein Fehler ist NICHT toedlich fuer die Installation (der Stack ist
+  //     angelegt und startbar), aber er wird gemeldet - ein stilles
+  //     "Update geht nicht" waere genau der Zustand, der zu dem Fehler gefuehrt
+  //     hat.
+  const sandbox = await sandboxRw(workDir);
+  if (sandbox.ok) {
+    logFn(`Sandbox: ${workDir} für die Armory freigegeben (Update-Helfer).`);
+  } else {
+    logFn(`Warnung: Sandbox-Ausnahme für ${workDir} nicht gesetzt `
+      + `(${sandbox.error || sandbox.stderr || 'unbekannt'}) - Image-Update wird voraussichtlich abbrechen.`);
+  }
 
   // Datenordner aus der .env anlegen, sonst legt docker sie als root an und
   // der Stack laeuft spaeter mit falschen Besitzern.

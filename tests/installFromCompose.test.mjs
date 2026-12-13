@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 
 // Wegwerf-DB VOR dem ersten Import (die Verbindung entsteht beim Import).
 const wegwerfDb = fs.mkdtempSync(path.join(os.tmpdir(), 'compose-install-'));
@@ -241,4 +242,186 @@ test('fehlt DB_PASSWORD in einer kuenftigen Vorlage, wird es ergaenzt', async ()
     const env = await readFile(path.join(res.workDir, '.env'), 'utf8');
     assert.match(env, /^DB_PASSWORD=[A-Za-z0-9]{24,}$/m, 'DB_PASSWORD wurde nicht ergaenzt');
   });
+});
+
+// --- Sandbox-Ausnahme (2026-12-13) -----------------------------------------
+//
+// Anlass: ein Nextcloud-Update brach ab mit "Read-only file system" auf
+// /opt/nextcloud. Ursache war nicht das Dateisystem, sondern ProtectSystem=
+// strict in game-armory.service. sudo erbt die Sandbox - der Helfer ist root
+// und darf trotzdem nicht schreiben.
+//
+// Fuer neue Compose-Stacks muss deshalb das Zielverzeichnis in die Sandbox-
+// Ausnahme. Getestet wird der AUFRUF (dass der Helfer mit dem richtigen Pfad
+// gerufen wird), nicht dass irgendwo der String "sandbox-rw" steht: eine
+// Zeile im Kommentar bliebe gruen, ohne dass etwas passiert.
+test('der Stack-Pfad wird als Sandbox-Ausnahme eingetragen', async () => {
+  await mitFetch({}, async (root) => {
+    const aufrufe = [];
+    // runCmd ist modul-privat; beobachtet wird ueber einen PATH-Shim auf
+    // `sudo`. Der Shim protokolliert die Argumente und tut so, als sei alles
+    // gut - so bleibt der Test unabhaengig von der echten sudoers-Regel.
+    const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sudo-shim-'));
+    const shim = path.join(shimDir, 'sudo');
+    fs.writeFileSync(shim, '#!/bin/bash\nprintf "%s\\n" "$*" >> "' + shimDir + '/aufrufe.log"\nexit 0\n', { mode: 0o755 });
+    const altPath = process.env.PATH;
+    process.env.PATH = shimDir + ':' + altPath;
+    try {
+      await installFromCompose({ id: 'immich', name: 'Immich', port: 2283, rack: rackFuer(root) });
+    } finally {
+      process.env.PATH = altPath;
+    }
+    const logDatei = path.join(shimDir, 'aufrufe.log');
+    assert.ok(fs.existsSync(logDatei), 'sudo wurde nie gerufen - keine Sandbox-Ausnahme');
+    const zeilen = fs.readFileSync(logDatei, 'utf8').trim().split('\n');
+    const erwartet = path.join(root, 'immich');
+    const treffer = zeilen.find((z) => z.includes('sandbox-rw') && z.includes(erwartet));
+    assert.ok(treffer, `kein sandbox-rw fuer ${erwartet}. Aufrufe:\n${zeilen.join('\n')}`);
+    // Die Unit muss die Armory sein, nicht irgendeine.
+    assert.match(treffer, /game-armory\.service/, `falsche Unit im Aufruf: ${treffer}`);
+    fs.rmSync(shimDir, { recursive: true, force: true });
+  });
+});
+
+test('ein Fehlschlag der Sandbox-Ausnahme bricht die Installation NICHT ab', async () => {
+  await mitFetch({}, async (root) => {
+    // Der Stack ist angelegt und startbar; nur das spaetere Update waere
+    // betroffen. Ein Abbruch hier wuerde eine funktionierende Installation
+    // wegwerfen - und der zweite Lauf scheiterte dann an "existiert bereits".
+    const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sudo-shim-fail-'));
+    const shim = path.join(shimDir, 'sudo');
+    fs.writeFileSync(shim, '#!/bin/bash\necho "boese" >&2\nexit 1\n', { mode: 0o755 });
+    const altPath = process.env.PATH;
+    process.env.PATH = shimDir + ':' + altPath;
+    let res;
+    try {
+      res = await installFromCompose({ id: 'immich', name: 'Immich', port: 2283, rack: rackFuer(root) });
+    } finally {
+      process.env.PATH = altPath;
+    }
+    assert.ok(res.workDir, 'installFromCompose haette trotzdem durchlaufen muessen');
+    assert.ok(fs.existsSync(path.join(res.workDir, '.env')), '.env fehlt trotz Warnung');
+    fs.rmSync(shimDir, { recursive: true, force: true });
+  });
+});
+
+// Der Helfer ist ein eigener Prozess mit eigenen Regeln. Geprueft wird er
+// direkt: dass `app/installer.js` ihn mit "sandbox-rw" ruft, beweist nichts
+// ueber das, was er daraus macht. Dieselbe Lehre wie bei Funktion + Aufrufer.
+const HELFER = path.resolve(import.meta.dirname, '../tools/armory-install-helper');
+
+// Der Helfer wird mit einer ERSETZTEN systemd-Wurzel ausgefuehrt.
+//
+// Anlass 2026-12-13, live: ein frueherer Testlauf rief den Helfer mit
+// /opt/armory-test-compose-XXXX/ziel1/immich. Das Drop-in landete echt in
+// /etc/systemd/system/game-armory.service.d/, der Test raeumte seinen Ordner
+// ab - und `systemctl restart game-armory` brach mit 226/NAMESPACE ab, weil
+// ReadWritePaths ein Verzeichnis nannte, das es nicht mehr gab. Das Panel war
+// fuer Minuten weg. Ein Test, der den Dienst ausschalten kann, ist kein Test.
+//
+// Deshalb: SYSTEMD_DIR/DAEMON_RELOAD aus der Umgebung, und die Tests richten
+// ihre eigene Attrappe ein. Was echt in /etc/systemd/system passiert, prueft
+// kein Test - das macht der Installer, einmal, mit Ansage.
+function helferLauf(args, { dir = null } = {}) {
+  const umgebung = { ...process.env };
+  if (dir) {
+    umgebung.ARMORY_SYSTEMD_DIR = dir;
+    umgebung.ARMORY_SYSTEMCTL = path.join(dir, 'systemctl-attrappe');
+    // `cat <unit>` sagt, dass die Unit existiert (nur game-armory.service),
+    // `daemon-reload` ist folgenlos. Kein echter systemd-Aufruf.
+    fs.writeFileSync(
+      umgebung.ARMORY_SYSTEMCTL,
+      '#!/bin/bash\n'
+        + 'if [[ "$1" == "cat" ]]; then\n'
+        + '  [[ "${2##*/}" == "game-armory.service" ]] && exit 0\n'
+        + '  exit 1\n'
+        + 'fi\n'
+        + 'exit 0\n',
+      { mode: 0o755 },
+    );
+  }
+  return spawnSync(HELFER, args, { encoding: 'utf8', env: umgebung });
+}
+
+// Jeder dieser Tests laeuft gegen eine EIGENE Attrappe von
+// /etc/systemd/system. Kein Aufruf hier darf echte Drop-ins schreiben - genau
+// das hat am 2026-12-13 das Panel fuer Minuten ausgeschaltet (226/NAMESPACE).
+function mitAttrappe(fn) {
+  const dir = fs.mkdtempSync('/tmp/armory-systemd-attrappe-');
+  try {
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('Helfer lehnt Verzeichnisse ausserhalb von /opt und /srv ab', () => {
+  mitAttrappe((dir) => {
+    const r = helferLauf(['sandbox-rw', 'game-armory.service', '/etc'], { dir });
+    assert.notEqual(r.status, 0, 'haette ablehnen muessen');
+    assert.match(r.stderr, /nicht erlaubt/, `falscher Grund: ${r.stderr}`);
+  });
+});
+
+test('Helfer lehnt Pfade mit ".." ab', () => {
+  mitAttrappe((dir) => {
+    const r = helferLauf(['sandbox-rw', 'game-armory.service', '/opt/../etc'], { dir });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /Ungueltiger Pfad|nicht erlaubt/, `falscher Grund: ${r.stderr}`);
+  });
+});
+
+test('Helfer lehnt einen nicht existierenden Unit-Namen ab', () => {
+  mitAttrappe((dir) => {
+    // Die Attrappe ist eine ANDERE Wurzel - dort gibt es die Unit nicht, und
+    // genau das soll der Helfer merken. (Gegen /etc/systemd/system wuerde er
+    // game-armory.service finden und weitermachen.)
+    const r = helferLauf(['sandbox-rw', 'gibtsnicht.service', '/opt/game-armory'], { dir });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /Unit nicht vorhanden/, `falscher Grund: ${r.stderr}`);
+  });
+});
+
+test('Helfer lehnt einen Unit-Namen mit Schraegstrich ab', () => {
+  mitAttrappe((dir) => {
+    const r = helferLauf(['sandbox-rw', '../../etc/passwd', '/opt/game-armory'], { dir });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /Ungueltiger Unit-Name/, `falscher Grund: ${r.stderr}`);
+  });
+});
+
+// DER Test zum Ausfall vom 2026-12-13: ein Wegwerf-Verzeichnis (wie es die
+// Testsuite selbst anlegt) darf NIE in eine echte Unit-Ausnahme wandern. Ohne
+// diese Regel schrieb der Test ein Drop-in, raeumte sein Verzeichnis ab, und
+// systemd verweigerte danach den Start der Armory (226/NAMESPACE).
+test('Wegwerf-Verzeichnisse werden nicht als Sandbox-Ausnahme eingetragen', () => {
+  mitAttrappe((dir) => {
+    const ziel = fs.mkdtempSync('/opt/armory-test-compose-');
+    try {
+      fs.mkdirSync(path.join(ziel, 'ziel1'));
+      const r = helferLauf(['sandbox-rw', 'game-armory.service', path.join(ziel, 'ziel1')], { dir });
+      // Das Verzeichnis existiert (sonst kaeme "Verzeichnis fehlt"), aber der
+      // Name verraet Testmaterial - also Ablehnung.
+      assert.notEqual(r.status, 0, 'Wegwerf-Pfad wurde akzeptiert');
+      assert.match(r.stderr, /Wegwerf-Verzeichnis/, `falscher Grund: ${r.stderr}`);
+      // Und nichts geschrieben.
+      const dropinDir = path.join(dir, 'game-armory.service.d');
+      assert.equal(fs.existsSync(dropinDir) && fs.readdirSync(dropinDir).length > 0, false,
+        'trotz Ablehnung wurde ein Drop-in geschrieben');
+    } finally {
+      fs.rmSync(ziel, { recursive: true, force: true });
+    }
+  });
+});
+
+// Gegenprobe zur Attrappe: der Helfer darf seine Schreibwurzel NICHT
+// ausserhalb von /tmp oder /var/tmp legen. Sonst waere "nur fuer Tests" eine
+// Behauptung ohne Deckung.
+test('die systemd-Wurzel laesst sich nicht auf /etc umbiegen', () => {
+  const r = spawnSync(HELFER, ['sandbox-rw', 'game-armory.service', '/opt/game-armory'], {
+    encoding: 'utf8',
+    env: { ...process.env, ARMORY_SYSTEMD_DIR: '/etc/systemd/system' },
+  });
+  assert.notEqual(r.status, 0, 'Umbiegen auf /etc wurde akzeptiert');
+  assert.match(r.stderr, /muss unter \/tmp oder \/var\/tmp liegen/, `falscher Grund: ${r.stderr}`);
 });

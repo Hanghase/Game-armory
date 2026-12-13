@@ -1,0 +1,413 @@
+#!/bin/bash
+# Game-Armory - Docker-Image-Update (privilegierter Helfer)
+#
+# Aufruf:  armory-docker-update <stack> check
+#          armory-docker-update <stack> apply <image-tag>
+#
+# Die Grenze ist dieselbe wie bei armory-docker-ctl: der Aufrufer nennt einen
+# NAMEN aus fester Tabelle, niemals einen Pfad. Die Compose-Datei entsteht
+# hier, aus der Tabelle.
+#
+# Was dieses Skript NIEMALS tut:
+#   - ein Image bauen, run/exec ausfuehren, einen Stack mit `down` abbauen
+#   - eine Version aus dem Netz ungeprueft uebernehmen
+#   - den Rueckweg vergessen: vor dem Wechsel wird die alte Compose-Datei
+#     gesichert und das alte Image mit einem festen Tag versehen, damit
+#     `apply <stack> rollback` immer moeglich bleibt.
+#
+# Warum der Rueckweg so wichtig ist (2026-11-26): ein Nextcloud-Container
+# bringt eine neue Version MIT, und die Datenbank wird beim ersten Start
+# hochgezogen (`occ upgrade` laeuft im Entrypoint). Ein Downgrade des Images
+# ist danach NICHT moeglich - die DB ist weiter als der Code, Nextcloud
+# verweigert den Start ("Downgrade is not supported"). Der einzige echte
+# Rueckweg ist deshalb ein DB-Backup VOR dem Update. Dieses Skript prueft,
+# ob es eines gibt, und bricht ab, wenn nicht.
+#
+# Bewusst KEIN automatisches Rollback nach Zeit: ein zurueckgespieltes
+# DB-Backup ueberschreibt alles, was seit dem Backup geschrieben wurde
+# (Mails, Termine, Dateien). Das ist ein Verlust, kein Rueckweg. Es muss eine
+# bewusste Entscheidung bleiben.
+
+set -euo pipefail
+
+ALLOWED_ACTIONS="check apply"
+
+# Stack-Tabelle - identisch zu armory-docker-ctl, plus die Angabe, welches
+# Feld im Image-Tag die Version ist (siehe bild_ist_gepinnt).
+#
+# Format: <name>|<compose-datei>|<dienst>|<image-repo>
+#
+# Nur EIN Dienst pro Stack: Image-Updates sind pro Dienst, nicht pro Stack.
+# Ein Stack mit vier Diensten (Nextcloud) hat genau einen Dienst, der ein
+# Versions-Image faehrt und ein Update braucht - die anderen sind gepinnt
+# (mariadb:11.8, redis:8-alpine) oder `latest` (onlyoffice).
+STACKS="
+nextcloud|/opt/nextcloud/docker-compose.yml|nc-app|nextcloud
+"
+
+BACKUP_ROOT="/opt/nextcloud/backups"
+ALLOWED_ROOT="/opt"
+# Wie lange die alte Compose-Datei aufgehoben wird (Sekunden). 90 Tage.
+KEEP_SECONDS=$((90 * 24 * 3600))
+
+# --- Argumente --------------------------------------------------------------
+stack="${1:-}"
+action="${2:-}"
+arg3="${3:-}"
+
+case " $ALLOWED_ACTIONS " in
+  *" $action "*) ;;
+  *) echo "Unerlaubte Aktion: ${action:-（fehlt)}" >&2; exit 2 ;;
+esac
+
+pruefe_stack() {
+  local name="${1:-}"
+  if [[ -z "$name" ]]; then
+    echo "Stack nicht erlaubt: (fehlt)" >&2
+    exit 9
+  fi
+  if [[ ! "$name" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    echo "Stack nicht erlaubt: $name" >&2
+    exit 9
+  fi
+  local zeile
+  while IFS= read -r zeile; do
+    [[ -z "$zeile" ]] && continue
+    [[ "${zeile%%|*}" == "$name" ]] && return 0
+  done <<< "$STACKS"
+  echo "Stack nicht erlaubt: $name" >&2
+  exit 9
+}
+
+stack_feld() {
+  local name="$1" feld="$2" zeile
+  while IFS= read -r zeile; do
+    [[ -z "$zeile" ]] && continue
+    if [[ "${zeile%%|*}" == "$name" ]]; then
+      printf '%s\n' "$zeile" | cut -d'|' -f"$feld"
+      return 0
+    fi
+  done <<< "$STACKS"
+  return 1
+}
+
+pruefe_stack "$stack"
+
+COMPOSE_FILE="$(stack_feld "$stack" 2)"
+DIENST="$(stack_feld "$stack" 3)"
+REPO="$(stack_feld "$stack" 4)"
+if [[ -z "$DIENST" || -z "$REPO" ]]; then
+  echo "Stack $stack ist unvollstaendig eingetragen" >&2
+  exit 3
+fi
+
+# Pfad aufloesen und gegen die Wurzel pruefen - wie in armory-docker-ctl.
+if [[ ! -e "$COMPOSE_FILE" ]]; then
+  echo "Compose-Datei nicht lesbar: $COMPOSE_FILE" >&2
+  exit 3
+fi
+AUFGELOEST="$(realpath -e "$COMPOSE_FILE" 2>/dev/null || true)"
+case "$AUFGELOEST" in
+  "$ALLOWED_ROOT"/*) ;;
+  *) echo "Compose-Datei ausserhalb von $ALLOWED_ROOT: ${AUFGELOEST:-?}" >&2; exit 3 ;;
+esac
+COMPOSE_FILE="$AUFGELOEST"
+
+compose() { docker compose -f "$COMPOSE_FILE" "$@"; }
+
+# --- Image-Zeile im Compose lesen und schreiben ----------------------------
+# Gesucht wird die `image:`-Zeile des eingetragenen Dienstes. Der Dienst steht
+# als eigene Zeile (`  nc-app:`), seine Felder sind tiefer eingerueckt.
+# Bewusst ueber die Einrueckung und nicht ueber einen YAML-Parser: die Datei
+# hat Kommentare und verschachtelte Umgebungsvariablen, ein Parser-Rundlauf
+# wuerde sie umformatieren - und ein Formatierungsfehler hier ist ein Ausfall.
+#
+# Rueckgabe: Zeilennummer und aktueller Tag in TAG/CURRENT_IMAGE.
+lese_image() {
+  local dienst="$1"
+  local zeilen_nr
+  zeilen_nr="$(grep -nE "^[[:space:]]{2}${dienst}:[[:space:]]*$" "$COMPOSE_FILE" | head -1 | cut -d: -f1)"
+  if [[ -z "$zeilen_nr" ]]; then
+    echo "Dienst $dienst nicht in $COMPOSE_FILE gefunden" >&2
+    exit 3
+  fi
+  # Innerhalb des Dienst-Blocks bis zum naechsten Service (2 Leerzeichen) suchen.
+  local block
+  block="$(awk -v start="$zeilen_nr" '
+    NR > start {
+      if ($0 ~ /^[[:space:]]{2}[A-Za-z0-9_-]+:[[:space:]]*$/) exit
+      print
+    }' "$COMPOSE_FILE")"
+
+  # image: <repo>:<tag>
+  local m
+  m="$(printf '%s\n' "$block" | grep -nE "^[[:space:]]+image:[[:space:]]" | head -1)"
+  if [[ -z "$m" ]]; then
+    echo "Dienst $dienst hat keine image-Zeile" >&2
+    exit 3
+  fi
+  # Zeilennummer RELATIV zum Block -> absolute Zeile
+  local rel="${m%%:*}"
+  IMAGE_LINE=$((zeilen_nr + rel))
+  CURRENT_IMAGE="$(printf '%s\n' "$m" | sed -E 's/^[0-9]+:[[:space:]]*image:[[:space:]]*//' | tr -d '\r' | xargs)"
+  CURRENT_TAG="${CURRENT_IMAGE##*:}"
+  CURRENT_REPO="${CURRENT_IMAGE%:*}"
+}
+
+# --- Versionsvergleich -----------------------------------------------------
+# Nur Ziffernbloecke vergleichen, alles andere (Suffixe wie -apache) bleibt
+# unberuehrt. Rueckgabe: -1 / 0 / 1
+vergleiche_tag() {
+  local a="$1" b="$2"
+  if [[ "$a" == "$b" ]]; then echo 0; return; fi
+  local IFS='.'
+  read -r -a A <<< "$a"
+  read -r -a B <<< "$b"
+  local i max=${#A[@]}
+  (( ${#B[@]} > max )) && max=${#B[@]}
+  for ((i = 0; i < max; i++)); do
+    local x="${A[i]:-0}" y="${B[i]:-0}"
+    # Der erste Block ist die Hauptversion, der zweite die Patch-Version usw.
+    local xi="${x%%[!0-9]*}" yi="${y%%[!0-9]*}"
+    [[ -z "$xi" ]] && xi=0
+    [[ -z "$yi" ]] && yi=0
+    if (( xi < yi )); then echo -1; return; fi
+    if (( xi > yi )); then echo 1; return; fi
+  done
+  # Gleiche Zahlen, unterschiedliche Suffixe: "35.0.3" vs "35.0.3-apache".
+  # Kein Update, nur anderer Variant - als gleich behandeln.
+  echo 0
+}
+
+# --- Docker Hub abfragen ---------------------------------------------------
+# Ohne Auth, ohne Rate-Limit-Ausnutzung: EIN Request pro Aufruf. Docker Hub
+# erlaubt 100 anonyme Anfragen je 6 Stunden - das Panel fragt beim Klick,
+# nicht im Minutentakt.
+hub_tags() {
+  curl -sS --max-time 20 \
+    "https://hub.docker.com/v2/repositories/library/${REPO}/tags?page_size=100&ordering=last_updated" \
+    || { echo "Docker Hub nicht erreichbar" >&2; exit 6; }
+}
+
+# Filtert Tags auf die Variante des laufenden Images (z.B. '-apache') und
+# liefert die hoechste Version.
+hoechste_version() {
+  local variante="$1" aktuell="$2"
+  local tags
+  tags="$(hub_tags | python3 -c '
+import json, sys, re
+d = json.load(sys.stdin)
+variante = sys.argv[1]
+out = []
+for r in d.get("results", []):
+    n = r["name"]
+    # Nur Variant-Tags ohne Suffix wie -beta, -rc
+    if not n.endswith(variante):
+        continue
+    if any(x in n for x in ("beta", "rc", "alpha", "-fpm")):
+        continue
+    out.append(n)
+print(json.dumps(out))
+' "$variante")" || exit 6
+
+  printf '%s' "$tags" | python3 -c '
+import json, sys, re
+tags = json.load(sys.stdin)
+def key(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v))
+tags.sort(key=key)
+print(tags[-1] if tags else "")
+'
+}
+
+# --- Sicherheitspruefung: existiert ein DB-Backup? -------------------------
+# Ein Update, das die DB hochzieht, laesst sich ohne Backup nicht zuruecknehmen.
+# Vorhandene Backups werden nur auf Existenz und Alter geprueft - nicht auf
+# Inhalt (das waere ein Restore-Test, nicht ein Update-Check).
+letztes_backup() {
+  local f
+  f="$(ls -1t "$BACKUP_ROOT"/db/nextcloud-db-*.sql.gz 2>/dev/null | head -1)"
+  [[ -n "$f" ]] && printf '%s\n' "$f"
+}
+
+# --- Befehle ----------------------------------------------------------------
+case "$action" in
+  check)
+    lese_image "$DIENST"
+    if [[ -z "$CURRENT_REPO" || -z "$CURRENT_TAG" ]]; then
+      echo "Image nicht lesbar: $CURRENT_IMAGE" >&2
+      exit 3
+    fi
+    if [[ "$CURRENT_TAG" == "latest" ]]; then
+      echo "Image laeuft auf 'latest' - keine Versionspruefung moeglich" >&2
+      exit 4
+    fi
+    # Variante aus dem Tag: "35.0.2-apache" -> "-apache". Besteht sie nur aus
+    # Version und Punkt, ist es keine Variante.
+    variante=""
+    if [[ "$CURRENT_TAG" =~ [a-z] ]]; then
+      variante="-${CURRENT_TAG##*-}"
+    fi
+    AKTUELL="${CURRENT_TAG%"$variante"}"     # "35.0.2"
+    NEUESTE="$(hoechste_version "$variante" "$AKTUELL")"
+    if [[ -z "$NEUESTE" ]]; then
+      echo "Keine passenden Tags bei Docker Hub gefunden" >&2
+      exit 6
+    fi
+    NEU_OHNE_VARIANTE="${NEUESTE%"$variante"}"
+    VGL="$(vergleiche_tag "$AKTUELL" "$NEU_OHNE_VARIANTE")"
+
+    backup="$(letztes_backup)"
+    backup_alter_h=""
+    if [[ -n "$backup" ]]; then
+      backup_alter_h=$(( ($(date +%s) - $(stat -c %Y "$backup")) / 3600 ))
+    fi
+
+    # JSON ausgeben, damit das Panel nichts nachparsen muss.
+    VGL="$VGL" AKTUELL="$AKTUELL" NEU="$NEU_OHNE_VARIANTE" TAG_NEU="$NEUESTE" \
+    TAG_AKTUELL="$CURRENT_TAG" VARIANTE="$variante" BACKUP="$backup" \
+    BACKUP_ALTER="$backup_alter_h" DIENST="$DIENST" IMAGE="$CURRENT_IMAGE" \
+    python3 -c '
+import json, os
+vgl = int(os.environ["VGL"])
+print(json.dumps({
+    "service": os.environ["DIENST"],
+    "image": os.environ["IMAGE"],
+    "currentTag": os.environ["TAG_AKTUELL"],
+    "currentVersion": os.environ["AKTUELL"],
+    "latestTag": os.environ["TAG_NEU"],
+    "latestVersion": os.environ["NEU"],
+    "variant": os.environ["VARIANTE"],
+    "updateAvailable": vgl < 0,
+    "ahead": vgl > 0,
+    "backupPath": os.environ["BACKUP"] or None,
+    "backupAgeHours": int(os.environ["BACKUP_ALTER"]) if os.environ["BACKUP_ALTER"] else None,
+}))
+'
+    ;;
+
+  apply)
+    TAG_NEU="$arg3"
+    if [[ -z "$TAG_NEU" ]]; then
+      echo "Ziel-Tag fehlt: apply <stack> <image-tag>" >&2
+      exit 2
+    fi
+    # Tag streng validieren: das landet in der Compose-Datei.
+    if [[ ! "$TAG_NEU" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9]+)?$ ]]; then
+      echo "Ungueltiger Tag: $TAG_NEU (erwartet z.B. 35.0.3-apache)" >&2
+      exit 2
+    fi
+
+    lese_image "$DIENST"
+
+    if [[ "$TAG_NEU" == "$CURRENT_TAG" ]]; then
+      echo "Image ist bereits auf $TAG_NEU - nichts zu tun" >&2
+      exit 5
+    fi
+
+    # Das neue Image muss zu dem bisherigen Repo-Variante passen - sonst
+    # waere ein Tippfehler ein kompletter Variantenwechsel (apache -> fpm).
+    ALT_REPO="${CURRENT_IMAGE%%:*}"
+    if [[ "$TAG_NEU" != *"${CURRENT_TAG##*.}"* ]] && [[ "$CURRENT_TAG" =~ [a-z] ]]; then
+      variante="-${CURRENT_TAG##*-}"
+      if [[ "$TAG_NEU" != *"$variante" ]]; then
+        echo "Tag $TAG_NEU passt nicht zur Variante $variante des laufenden Images" >&2
+        exit 2
+      fi
+    fi
+
+    # 1) Es MUSS ein DB-Backup geben. Ohne Rueckweg kein Update.
+    backup="$(letztes_backup)"
+    if [[ -z "$backup" ]]; then
+      echo "Kein DB-Backup gefunden in $BACKUP_ROOT/db - Update abgelehnt." >&2
+      echo "Ein Nextcloud-Image-Update zieht die Datenbank hoch; ohne Backup ist " >&2
+      echo "ein Rueckweg nicht moeglich (Downgrade wird von Nextcloud verweigert)." >&2
+      exit 7
+    fi
+    backup_alter_h=$(( ($(date +%s) - $(stat -c %Y "$backup")) / 3600 ))
+    if (( backup_alter_h > 24 * 14 )); then
+      echo "Letztes DB-Backup ist ${backup_alter_h}h alt (> 14 Tage) - Update abgelehnt." >&2
+      echo "Bitte nc-backup.service ausloesen: systemctl start nc-backup.service" >&2
+      exit 7
+    fi
+
+    # 2) Alten Stand sichern: Compose-Datei UND altes Image mit festem Tag.
+    #    Das Image wird unter <repo>:<alter-tag>-preupdate markiert. Es hilft
+    #    nicht gegen ein hochgezogenes DB-Schema (siehe Kopf), aber gegen den
+    #    häufigsten Fall: das neue Image startet nicht (fehlendes Modul,
+    #    kaputtes Tag). Dann ist der alte Stand sofort wieder da.
+    # 2) Schreibprobe, BEVOR irgendetwas veraendert wird (2026-11-26).
+    #    Live-Fall: `cp: cannot create regular file ... Read-only file system`
+    #    - gemeldet um 20:02:30, danach als root nicht reproduzierbar. Der
+    #    Fehler kam also aus einem anderen Kontext (anderer Nutzer, Container,
+    #    Overlay). Ohne Probe passiert er NACH dem Image-Markieren und hinterlaesst
+    #    einen halbfertigen Stand. Die Probe fragt genau die Operation ab, die
+    #    gleich scheitern wuerde - Datei anlegen im selben Verzeichnis.
+    probe="$(dirname "$COMPOSE_FILE")/.schreibprobe.$$"
+    if ! ( : > "$probe" ) 2>/dev/null; then
+      {
+        echo "Abbruch: $(dirname "$COMPOSE_FILE") ist nicht beschreibbar."
+        echo "  Aufrufer : $(id -un) (uid $(id -u)), PATH=$PATH"
+        echo "  Grund    : $( ( : > "$probe" ) 2>&1 | tail -1 )"
+        echo "  Mount    : $(findmnt -T "$(dirname "$COMPOSE_FILE")" -no OPTIONS 2>/dev/null || echo unbekannt)"
+        echo "  Hinweis  : 'Read-only file system' bei einem normalen Nutzer bedeutet"
+        echo "             meist fehlende Rechte, nicht ein RO-Mount. Laeuft der Helfer"
+        echo "             in einem Container, ist der Pfad dort oft wirklich read-only."
+        echo "  Es wurde nichts geaendert."
+      } >&2
+      exit 9
+    fi
+    rm -f "$probe"
+
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    cp -p "$COMPOSE_FILE" "$COMPOSE_FILE.bak-$stamp"
+    echo "[1/5] Compose gesichert: $COMPOSE_FILE.bak-$stamp"
+
+    SICHER="$ALT_REPO:$CURRENT_TAG-preupdate"
+    if ! docker tag "$CURRENT_IMAGE" "$SICHER" 2>/dev/null; then
+      echo "WARN altes Image konnte nicht markiert werden ($CURRENT_IMAGE)" >&2
+    else
+      echo "[2/5] Altes Image markiert: $SICHER"
+    fi
+
+    # 3) Neue Compose-Zeile schreiben - genau eine Zeile, kein Parser-Rundlauf.
+    #    Ein sed-Ausdruck mit / als Trenner waere bei Tags mit / kaputt; die
+    #    Tag-Validierung oben verbietet / bereits.
+    NEUES_IMAGE="$ALT_REPO:$TAG_NEU"
+    sed -i "${IMAGE_LINE}s|^\([[:space:]]*image:[[:space:]]*\).*|\1$NEUES_IMAGE|" "$COMPOSE_FILE"
+    echo "[3/5] Compose: $CURRENT_IMAGE -> $NEUES_IMAGE"
+    if ! grep -qE "^[[:space:]]*image:[[:space:]]*${NEUES_IMAGE//\//\\/}[[:space:]]*$" "$COMPOSE_FILE"; then
+      cp -p "$COMPOSE_FILE.bak-$stamp" "$COMPOSE_FILE"
+      echo "Compose-Aenderung nicht angekommen - zurueckgesetzt, nichts passiert." >&2
+      exit 8
+    fi
+
+    # 4) Image ziehen. Erst NACH dem Sichern, damit ein fehlgeschlagener
+    #    Pull die laufende Instanz nicht beruehrt.
+    if ! compose pull "$DIENST" 2>&1 | sed 's/^/      /'; then
+      cp -p "$COMPOSE_FILE.bak-$stamp" "$COMPOSE_FILE"
+      echo "Pull fehlgeschlagen - Compose zurueckgesetzt, Container unveraendert." >&2
+      exit 8
+    fi
+    echo "[4/5] Image gezogen"
+
+    # 5) Container neu erstellen. --no-deps: nc-db und nc-redis bleiben
+    #    unberuehrt und laufen weiter - ein mitgezogener DB-Container waere
+    #    ein zweites Risiko ohne Nutzen.
+    echo "[5/5] Container neu erstellen..."
+    if ! compose up -d --no-deps "$DIENST" 2>&1 | sed 's/^/      /'; then
+      echo "Container-Erstellung fehlgeschlagen. Compose liegt als $COMPOSE_FILE.bak-$stamp" >&2
+      echo "Rueckweg: cp $COMPOSE_FILE.bak-$stamp $COMPOSE_FILE && docker compose -f $COMPOSE_FILE up -d --no-deps $DIENST" >&2
+      exit 8
+    fi
+
+    # Alte Compose-Sicherungen aufraeumen (aelter als KEEP_SECONDS).
+    find "$(dirname "$COMPOSE_FILE")" -maxdepth 1 -name "$(basename "$COMPOSE_FILE").bak-*" \
+      -type f -mtime +$((KEEP_SECONDS / 86400)) -delete 2>/dev/null || true
+
+    echo "fertig"
+    ;;
+
+esac
+
+exit 0

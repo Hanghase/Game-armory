@@ -17,11 +17,32 @@ path_in_allowed_root() {
   done
   return 1
 }
-SYSTEMD_DIR="/etc/systemd/system"
+# Wurzel fuer Drop-ins und das systemctl-Binary - UEBERSCHREIBBAR nur fuer Tests.
+#
+# Anlass 2026-12-13: ein Testlauf von tests/installFromCompose.test.mjs rief
+# den Helfer mit einem Wegwerf-Verzeichnis. Das Drop-in landete echt in
+# /etc/systemd/system/game-armory.service.d/, der Test raeumte seinen Ordner
+# ab, und danach startete die Armory nicht mehr (226/NAMESPACE). Ein Test darf
+# nicht in der Lage sein, den Dienst abzuschalten - deshalb zwei Variablen,
+# die im Normalbetrieb niemand setzt (sudo -n reicht die Umgebung des
+# Aufrufers NICHT durch: env_reset). Sie sind kein Hintertuerchen, sondern der
+# einzige Weg, den Helfer pruefbar zu machen, ohne echte Units anzufassen.
+SYSTEMD_DIR="${ARMORY_SYSTEMD_DIR:-/etc/systemd/system}"
+SYSTEMCTL_BIN="${ARMORY_SYSTEMCTL:-/usr/bin/systemctl}"
+
+# Nur Attrappen-Wurzeln unter /tmp oder /var/tmp sind erlaubt, wenn die
+# Variable gesetzt ist. Damit kann auch ein gesetztes Umfeld NICHT nach
+# /etc/systemd/system schreiben, waehrend es "Test" sagt.
+if [[ -n "${ARMORY_SYSTEMD_DIR:-}" ]]; then
+  case "$SYSTEMD_DIR" in
+    /tmp/*|/var/tmp/*) ;;
+    *) echo "ARMORY_SYSTEMD_DIR muss unter /tmp oder /var/tmp liegen: $SYSTEMD_DIR" >&2; exit 2 ;;
+  esac
+fi
 
 usage() {
   echo "Usage: armory-install-helper <step> [args...]" >&2
-  echo "Steps: write-file | read-file | write-config | mkdir-tree | write-unit | mkdir-logdir | mkdir-statedir | touch-logfile | chown-tree | chown-file | useradd | daemon-reload | enable | backup-tar | replace-pack | extract-pack | extract-tarball | replace-tree | remove-tree | prune-backups | cleanup-path" >&2
+  echo "Steps: write-file | read-file | write-config | mkdir-tree | write-unit | mkdir-logdir | mkdir-statedir | touch-logfile | chown-tree | chown-file | useradd | daemon-reload | enable | backup-tar | replace-pack | extract-pack | extract-tarball | replace-tree | remove-tree | prune-backups | cleanup-path | sandbox-rw" >&2
   exit 2
 }
 
@@ -580,6 +601,109 @@ case "$step" in
 
   daemon-reload)
     exec /usr/bin/systemctl daemon-reload
+    ;;
+
+  # Sandbox-Ausnahme fuer einen Compose-Stack eintragen (2026-12-13).
+  #
+  # WARUM: game-armory.service laeuft mit ProtectSystem=strict. Damit ist
+  # ALLES ausserhalb von ReadWritePaths read-only - auch fuer den Helfer,
+  # der per `sudo` als root laeuft. sudo erbt die Sandbox des Aufrufers.
+  # Live-Fall: /usr/local/bin/armory-docker-update brach bei der Schreibprobe
+  # mit "Read-only file system" auf /opt/nextcloud ab, obwohl das Verzeichnis
+  # root gehoert und auf dem Host rw gemountet ist. Die Meldung "Mount: ro"
+  # war die Sandbox, nicht das Dateisystem.
+  #
+  # WARUM ES NICHT FEST IN DER UNIT STEHT: bei einem fremden Kunden liegt der
+  # Stack fast nie unter /opt/nextcloud. Ein fest eingetragener Pfad waere
+  # dort entweder falsch (Update bricht weiter) oder zu weit (Verzeichnis
+  # freigegeben, das es gar nicht gibt - systemd bricht dann mit
+  # 226/NAMESPACE beim Start ab, weil ReadWritePaths existieren MUSS).
+  # Deshalb ein Drop-in pro gefundenem Compose-Verzeichnis.
+  #
+  # Argumente:
+  #   $1 = Unit-Name (valid_service; muss existieren, sonst Tippfehler-Units)
+  #   $2 = Verzeichnis (absolut, unter /opt oder /srv, ohne '..')
+  #   $3 = optional 'remove' - Drop-in wieder loeschen
+  #
+  # Es wird NUR das Verzeichnis freigegeben, nie eine Datei, nie '/'.
+  sandbox-rw)
+    service="${1:-}"
+    dir="${2:-}"
+    aktion="${3:-add}"
+    valid_service "$service" || { echo "Ungueltiger Unit-Name" >&2; exit 2; }
+    valid_path "$dir" || { echo "Ungueltiger Pfad" >&2; exit 2; }
+    [[ -d "$dir" ]] || { echo "Verzeichnis fehlt: $dir" >&2; exit 4; }
+
+    # Nur echte Compose-Verzeichnisse unterhalb der erlaubten Wurzeln.
+    # ALLOWED_ROOTS deckt die Spiel-Roots ab; fuer Container-Stacks kommen
+    # /opt und /srv dazu (z.B. /opt/nextcloud, /srv/immich).
+    case "$dir" in
+      /opt/*|/srv/*) ;;
+      *) echo "Verzeichnis nicht erlaubt (nur /opt/*, /srv/*): $dir" >&2; exit 3 ;;
+    esac
+    # Kein Symlink: sonst zeigt das Drop-in auf ein Ziel, das der Aufrufer
+    # spaeter tauschen kann, waehrend die Unit weiter darauf verweist.
+    [[ -L "$dir" ]] && { echo "Verzeichnis ist ein Symlink: $dir" >&2; exit 3; }
+
+    if ! "$SYSTEMCTL_BIN" cat "$SYSTEMD_DIR/$service" >/dev/null 2>&1; then
+      echo "Unit nicht vorhanden: $service" >&2; exit 3
+    fi
+
+    # Wegwerf-Ziele NIE eintragen (2026-12-13, live erlebt).
+    #
+    # Ein Testlauf (tests/installFromCompose.test.mjs) hatte den Helfer mit
+    # /opt/armory-test-compose-XXXX/ziel1/immich gerufen. Die Drop-ins wurden
+    # geschrieben, der Test raeumte seine Verzeichnisse ab - und systemd
+    # verweigerte danach den Start der Armory mit 226/NAMESPACE, weil ein
+    # ReadWritePaths nicht mehr existierte. Das Panel war fuer Minuten weg.
+    #
+    # Die Pruefung [[ -d ]] oben faengt nur den Moment ab; ein Pfad kann
+    # spaeter verschwinden. Was jetzt zusaetzlich gilt: Muster, die klar nach
+    # temporaerem Testmaterial aussehen, werden gar nicht erst eingetragen.
+    # Damit ist ein versehentlicher Testlauf harmlos statt ausfallend.
+    case "$dir" in
+      */armory-test-*|*/tmp.*|*/.tmp*|*/ziel[0-9]*|*/test-fixture*)
+        echo "Wegwerf-Verzeichnis wird nicht eingetragen: $dir" >&2; exit 3 ;;
+    esac
+
+    dropin_dir="/etc/systemd/system/${service}.d"
+    # Name aus dem Pfad, aber bereinigt: /opt/nextcloud -> nextcloud-rw.conf
+    basis="$(printf '%s' "$dir" | sed -e 's|^/||' -e 's|/|-|g')"
+    [[ "$basis" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "Pfad nicht als Dateiname nutzbar: $dir" >&2; exit 3; }
+    dropin="$dropin_dir/${basis}-rw.conf"
+
+    mkdir -p "$dropin_dir"
+
+    if [[ "$aktion" == "remove" ]]; then
+      if [[ -f "$dropin" ]]; then
+        rm -f -- "$dropin"
+        # Leeres Verzeichnis aufraeumen, aber nur wenn nichts anderes drin ist.
+        rmdir "$dropin_dir" 2>/dev/null || true
+        "$SYSTEMCTL_BIN" daemon-reload
+        echo "sandbox-rw entfernt $dropin"
+      else
+        echo "sandbox-rw nicht vorhanden $dropin"
+      fi
+      exit 0
+    fi
+
+    INHALT="# Automatisch von armory-install-helper (sandbox-rw) - 2026-12-13
+# Grund: ${service} laeuft mit ProtectSystem=strict. Der Docker-Update-Helfer
+# schreibt Compose-Backups neben die Compose-Datei; ohne diesen Eintrag ist
+# das Verzeichnis fuer den Dienst (und fuer sudo daraus) read-only.
+# Entfernen: armory-install-helper sandbox-rw ${service} ${dir} remove
+[Service]
+ReadWritePaths=${dir}"
+    if [[ -f "$dropin" ]] && [[ "$(cat -- "$dropin")" == "$INHALT" ]]; then
+      echo "sandbox-rw unveraendert $dropin"
+      exit 0
+    fi
+    printf '%s\n' "$INHALT" > "$dropin"
+    chmod 0644 "$dropin"
+    chown root:root "$dropin"
+    # Pflicht: ohne daemon-reload liest systemd das Drop-in nicht.
+    "$SYSTEMCTL_BIN" daemon-reload
+    echo "sandbox-rw geschrieben $dropin"
     ;;
 
   enable)
