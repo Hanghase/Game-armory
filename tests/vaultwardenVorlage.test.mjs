@@ -85,19 +85,16 @@ test('Rack: vaultwarden verlangt eine Domain und sagt es', async () => {
 
 // --- 2) Der Installer-Zweig ------------------------------------------------
 
+// Aus der ECHTEN Rack-Datei, nicht von Hand nachgebaut: sonst prueft der Test
+// ein Rack, das es so nicht gibt. Genau das war beim ersten Lauf der Fehler -
+// das Test-Rack hatte kein `zugang`, und der Leerfall-Test blieb deshalb gruen
+// gegen den falschen Code.
 function rackFuer(root) {
-  return {
-    id: 'vaultwarden',
-    kind: 'compose',
-    defaultRoot: root,
-    source: {
-      type: 'compose',
-      repo: 'dani-garcia/vaultwarden',
-      composeQuelle: 'vorlage',
-      composeAsset: 'docker-compose.yml',
-      envAsset: 'example.env',
-    },
-  };
+  const rack = JSON.parse(
+    fs.readFileSync(path.join(REPO, 'racks', 'vaultwarden.rack.json'), 'utf8'),
+  );
+  rack.defaultRoot = root;
+  return rack;
 }
 
 // fetch-Zaehler: beim Vorlagen-Weg darf kein einziger Aufruf passieren
@@ -157,5 +154,53 @@ test('Installer bricht klar ab, wenn die Vorlage fehlt (kein stiller 404)', asyn
       (err) => /Vorlage templates\/gibtesnicht\//.test(err.message),
       'Meldung muss den fehlenden Vorlagenpfad nennen',
     );
+  });
+});
+
+// --- 3) Die Domain kommt an, wo sie hingehoert -----------------------------
+
+test('Domain und Modus landen in der .env, die Modus-Angabe im Log', async () => {
+  await mitFetch(async (root) => {
+    const zeilen = [];
+    const res = await installFromCompose({
+      id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack: rackFuer(root),
+      zugang: { modus: 'public', domain: 'vault.example.de' },
+      log: (l) => zeilen.push(l),
+    });
+    const env = await readFile(path.join(res.workDir, '.env'), 'utf8');
+
+    assert.match(env, /^DOMAIN=https:\/\/vault\.example\.de$/m,
+      'DOMAIN muss als https-URL in der .env stehen');
+    assert.match(env, /^VW_PORT=8222$/m, 'VW_PORT muss der gewaehlte Port sein');
+    assert.match(env, /^VAULTWARDEN_VERSION=1\.37\.5$/m, 'Version muss aus dem Release kommen');
+    assert.match(env, /^SIGNUPS_ALLOWED=false$/m, 'Rack sagt signups=aus');
+
+    // Das Admin-Token ist da, aber NICHT im Log und nicht im Klartext-Pfad.
+    const token = /^ADMIN_TOKEN=(.+)$/m.exec(env);
+    assert.ok(token && token[1].length >= 30, 'ADMIN_TOKEN muss erzeugt werden');
+    assert.ok(!zeilen.join('\n').includes(token[1]), 'das Token darf nicht im Log stehen');
+  });
+});
+
+test('.env hat Rechte 600 - sie enthaelt das Admin-Token im Klartext', async () => {
+  await mitFetch(async (root) => {
+    const res = await installFromCompose({
+      id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack: rackFuer(root),
+      zugang: { modus: 'public', domain: 'vault.example.de' },
+    });
+    const rechte = fs.statSync(path.join(res.workDir, '.env')).mode & 0o777;
+    assert.equal(rechte, 0o600, `erwartet 600, ist ${rechte.toString(8)}`);
+  });
+});
+
+test('ohne Erreichbarkeits-Wahl wird KEINE Domain erfunden', async () => {
+  await mitFetch(async (root) => {
+    const res = await installFromCompose({
+      id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack: rackFuer(root),
+    });
+    const env = await readFile(path.join(res.workDir, '.env'), 'utf8');
+    // Die Vorlage hat einen Beispielwert - der muss stehen bleiben duerfen,
+    // aber er darf nicht so aussehen, als haette jemand gewaehlt.
+    assert.doesNotMatch(env, /vault\.example\.de/, 'kein erfundener Domain-Wert');
   });
 });

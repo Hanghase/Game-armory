@@ -1037,6 +1037,63 @@ const INSTALL_TYPE_FOR_METHOD = {
   compose: 'compose',
 };
 
+// --- Erreichbarkeits-Wahl pruefen (1.8.0) -----------------------------------
+//
+// Das Rack sagt, was der Dienst BRAUCHT; der Betreiber sagt, was er WILL. Diese
+// Funktion bringt beides zusammen und lehnt ab, was nicht zusammenpasst.
+//
+// Bewusst hier und nicht im Frontend: die Formularpruefung ist Bequemlichkeit,
+// diese ist die Zusicherung.
+function pruefeZugangWahl(rack, source, { id }) {
+  const z = rack?.zugang;
+  if (!z) {
+    // Rack ohne Angabe: es wird nichts gefragt und nichts behauptet. Schickt
+    // das Frontend trotzdem eine Domain, ist das kein Fehler - aber sie wird
+    // NICHT in die .env geschrieben, weil kein envVariable vereinbart ist.
+    return null;
+  }
+
+  const modus = source?.zugangModus ?? z.standardModus ?? null;
+  const erlaubt = Array.isArray(z.erlaubteModi) && z.erlaubteModi.length
+    ? z.erlaubteModi
+    : ['public'];
+
+  if (modus !== null && !erlaubt.includes(modus)) {
+    throw new InstallerError(
+      `Der Modus "${modus}" ist fuer ${rack.name} nicht vorgesehen (erlaubt: ${erlaubt.join(', ')}).`,
+    );
+  }
+
+  const roh = typeof source?.zugangDomain === 'string' ? source.zugangDomain.trim().toLowerCase() : '';
+  const domainNoetig = z.domainPflicht === true && modus !== 'port';
+
+  if (!roh) {
+    if (domainNoetig) {
+      throw new InstallerError(
+        `${rack.name} braucht eine eigene Domain (${z.tlsPflicht ? 'und HTTPS' : 'und ein Zertifikat'}) - `
+        + 'ohne Domain laesst sich das nicht einrichten. Bitte im Feld "Domain" eintragen.',
+      );
+    }
+    return { modus, domain: null };
+  }
+
+  if (!gueltigeDomain(roh)) {
+    throw new InstallerError(
+      `Ungültiger Domainname: ${roh} (erwartet wird ein Hostname wie dienst.example.de, keine IP und kein Pfad).`,
+    );
+  }
+
+  // Domain im Modus "port" ist ein Widerspruch: wer keinen Proxy will, braucht
+  // auch keine Domain - und wer eine Domain eintraegt, will sie benutzen.
+  if (modus === 'port' && z.domainPflicht === true) {
+    throw new InstallerError(
+      `${rack.name} kann nicht im Modus "port" laufen (domainPflicht) - bitte "public" oder "intern" waehlen.`,
+    );
+  }
+
+  return { modus, domain: roh };
+}
+
 installRouter.post('/installs', requirePerm('sword.create'), async (req, res) => {
   const body = req.body ?? {};
   const { id, name, port, source, rackId, root } = body;
@@ -1166,8 +1223,15 @@ installRouter.post('/installs', requirePerm('sword.create'), async (req, res) =>
         ? root.trim()
         : (rack?.defaultRoot ?? null);
       const rackFuerInstall = rackRoot ? { ...rack, defaultRoot: rackRoot } : rack;
+      // Erreichbarkeit (2026-12-13, 1.8.0). Das Frontend darf hier nur
+      // WOLLEN aeussern - die Regel kommt aus dem Rack.
+      //
+      // Geprueft wird gegen rack.zugang, nicht gegen das, was der Browser
+      // schickt: ein manipulierter Request darf keinen "port"-Modus an einem
+      // Dienst erwirken, der domainPflicht hat.
+      const zugang = pruefeZugangWahl(rack, source, { id });
       result = await installFromCompose(
-        { id, name, port, rack: rackFuerInstall },
+        { id, name, port, rack: rackFuerInstall, zugang },
         { log },
       );
     } else {
@@ -1308,4 +1372,4 @@ installRouter.post('/system/self-update/apply', requireRole('superuser'), async 
 wrapRouter(installRouter);
 
 // Hilfs-Export fuer spaetere Job-ID-Generierung / Tests.
-export { installJobs, randomUUID };
+export { installJobs, randomUUID, pruefeZugangWahl };

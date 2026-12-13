@@ -1267,6 +1267,29 @@ durchgelassen und der Vorfall geloggt (fail-open).</p>
           <p class="hint">Ein bereits vorhandenes Zielverzeichnis wird <b>nie</b>
             überschrieben — der Lauf bricht dann ab, bevor etwas geschrieben wird.</p>
           <p class="hint">Quelle: <code class="pathhint" id="upComposeSource">—</code></p>
+
+          <!-- Erreichbarkeit (2026-12-13, 1.8.0). Nur sichtbar, wenn das Rack
+               ein "zugang" deklariert - sonst wird nichts gefragt und der
+               Bereich bleibt aus, wie bei allen Bestands-Racks. -->
+          <div id="upZugang" style="display:none;">
+            <h4>Erreichbarkeit</h4>
+            <p class="hint" id="upZugangWarum">—</p>
+
+            <label for="upZugangDomain">Domain</label>
+            <input id="upZugangDomain" type="text" autocomplete="off"
+                   placeholder="vault.example.de" spellcheck="false">
+            <p class="hint" id="upZugangDomainHinweis">—</p>
+
+            <label for="upZugangModus">Zugriff</label>
+            <select id="upZugangModus"></select>
+
+            <div id="upZugangUmgebung" class="status-box" style="display:none;">
+              <div class="grow">
+                <div id="upZugangBefund">—</div>
+                <div class="meta" id="upZugangFazit">—</div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div id="upTabGithub" style="display:none;">

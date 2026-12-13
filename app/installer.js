@@ -1786,7 +1786,7 @@ export async function installFromCurseForge({ id, name, modId, fileId, port, acc
 //   * Das DB-Passwort wird zufaellig erzeugt, nie vom Aufrufer uebernommen.
 //   * Die .env wird NIE ueberschrieben, wenn sie schon existiert.
 export async function installFromCompose(
-  { id, name, port, rack, log = () => {} },
+  { id, name, port, rack, zugang = null, log = () => {} },
   { log: log2 = () => {} } = {},
 ) {
   const logFn = (m) => { log(m); log2(m); };
@@ -1902,6 +1902,66 @@ export async function installFromCompose(
   // sonst startet der Stack mit dem Platzhalter-Passwort "postgres".
   if (!/^DB_PASSWORD=/m.test(env)) env += `\nDB_PASSWORD=${dbPassword}\n`;
   if (!/^IMMICH_VERSION=/m.test(env)) env += `\nIMMICH_VERSION=${version}\n`;
+
+  // Vorlagen-Variablen (2026-12-13, Vaultwarden): eine Vorlage aus
+  // templates/ benutzt eigene Platzhalter. Gesetzt werden sie NUR, wenn sie in
+  // der Vorlage vorkommen - eine fremde Release-Datei (Immich) darf keine
+  // Variablen angedichtet bekommen, die sie nie gelesen haette.
+  // Vorlagen-Variablen: nur setzen, was in der Vorlage steht. Eine Vorlage aus
+  // templates/ benutzt eigene Platzhalter; eine fremde Release-Datei (Immich)
+  // bekommt keine Variablen angedichtet, die sie nie gelesen haette.
+  const setzeVar = (name, wert) => {
+    const zeile = new RegExp(`^${name}=.*$`, 'm');
+    if (zeile.test(envText)) env = env.replace(zeile, `${name}=${wert}`);
+  };
+  setzeVar('VAULTWARDEN_VERSION', version);
+  setzeVar('VW_PORT', port);
+
+  // Admin-Token: zufaellig, NIE aus einer Vorlage, nie im Log. Ohne ihn ist
+  // die /admin-Oberflaeche von Vaultwarden gar nicht erreichbar - dann kommt
+  // niemand an Benutzerverwaltung und Backup-Optionen.
+  if (/^ADMIN_TOKEN=/m.test(envText)) {
+    const adminToken = randomBytes(32).toString('base64').replace(/[^A-Za-z0-9]/g, '').slice(0, 40);
+    env = env.replace(/^ADMIN_TOKEN=.*$/m, `ADMIN_TOKEN=${adminToken}`);
+    logFn('Admin-Token erzeugt (liegt in der .env, Rechte 600 — nicht im Log).');
+  }
+
+  // Registrierung: das RACK entscheidet, nicht die Vorlage. Wer den Dienst
+  // allein nutzt, will keine offene Anmeldung.
+  const signups = rack.zugang?.signups;
+  if (signups) {
+    const wert = signups === 'offen' ? 'true' : 'false';
+    if (/^SIGNUPS_ALLOWED=/m.test(env)) {
+      env = env.replace(/^SIGNUPS_ALLOWED=.*$/m, `SIGNUPS_ALLOWED=${wert}`);
+    } else {
+      env += `\nSIGNUPS_ALLOWED=${wert}\n`;
+    }
+  }
+
+  // Erreichbarkeit (1.8.0): die oeffentliche URL in die Variable, die das Rack
+  // benennt. Das ist der Punkt, an dem Vaultwarden seine eigenen Links richtig
+  // baut - ohne ihn landet der Web-Vault auf einer Adresse, die es nicht gibt.
+  // Ohne Wahl: die Domain-Variable NICHT mit einem Beispielwert stehen lassen.
+  // Sonst baut Vaultwarden seine Links auf "vault.example.de" - eine Adresse,
+  // die es beim Kunden nicht gibt. Lieber leer, dann sagt der Dienst beim Start
+  // deutlich, dass DOMAIN fehlt.
+  if ((!zugang || !zugang.domain) && rack.zugang?.envVariable) {
+    const name = rack.zugang.envVariable;
+    env = env.replace(new RegExp(`^${name}=.*$`, 'm'), `${name}=`);
+    logFn(`${name} bleibt leer — ohne Domain baut der Dienst keine Links (Handarbeit nötig).`);
+  }
+
+  if (zugang && zugang.domain && rack.zugang?.envVariable) {
+    const name = rack.zugang.envVariable;
+    if (!/^[A-Z][A-Z0-9_]*$/.test(name)) {
+      throw new InstallerError(`Rack ${rack.id}: zugang.envVariable ist kein Variablenname (${name}).`);
+    }
+    const wert = `https://${zugang.domain}`;
+    const zeile = new RegExp(`^${name}=.*$`, 'm');
+    env = zeile.test(env) ? env.replace(zeile, `${name}=${wert}`) : `${env}\n${name}=${wert}\n`;
+    logFn(`Domain eingetragen: ${name}=${wert} (Modus: ${zugang.modus ?? 'unbekannt'}).`);
+  }
+
   await writeFile(join(workDir, '.env'), env, { encoding: 'utf8', mode: 0o600 });
 
   // 4b) Sandbox-Ausnahme fuer dieses Verzeichnis (2026-12-13).

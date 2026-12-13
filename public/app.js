@@ -1736,14 +1736,177 @@ function arsenalLabel(id) {
         if (quelle) {
           const r = selectedRack;
           const repo = r?.source?.repo ?? null;
-          // Kein erfundener Text: wenn das Rack nichts hergibt, sagen wir das.
-          quelle.textContent = repo ? (repo + ' — ' + (r.source.composeAsset ?? 'docker-compose.yml')) : 'vom Rack nicht angegeben';
+          const datei = r?.source?.composeAsset ?? 'docker-compose.yml';
+          // Die Quelle ehrlich benennen: bei einer Vorlage liegt die Datei
+          // NICHT beim Projekt, sondern neben der Armory. Wer das verwechselt,
+          // sucht beim falschen GitHub-Repo nach einer Datei, die es dort nie
+          // gab (Vaultwarden: alle Compose-Dateien im Tag -> 404).
+          if (!repo) {
+            quelle.textContent = 'vom Rack nicht angegeben';
+          } else if (r.source.composeQuelle === 'vorlage') {
+            quelle.textContent = `${datei} aus der Armory-Vorlage (nicht vom Projekt ${repo})`;
+          } else {
+            quelle.textContent = `${repo} — ${datei}`;
+          }
         }
+        zugangBereichAufbauen();
       }
       if (tab === 'docker') dockerTabLaden();
       document.querySelectorAll('#upTabs button').forEach((b) => {
         b.classList.toggle('active', b.dataset.tab === tab);
       });
+    }
+
+    // --- Erreichbarkeit im Compose-Dialog (2026-12-13, 1.8.0) ----------------
+    //
+    // Felix' Frage: die Erreichbarkeit muss bei der Erstinstallation
+    // einstellbar sein, nicht im Gespraech geklaert werden.
+    //
+    // Das Rack entscheidet, ob gefragt wird: ohne `zugang` bleibt der Bereich
+    // aus (alle Bestands-Racks). Mit `zugang` steht hier Domain und Modus -
+    // und dazu die gemessene Umgebung, damit niemand eine Domain eintraegt,
+    // deren Zertifikat auf diesem Host gar nicht zu holen ist.
+    let zugangUmgebung = null;     // letzte Antwort von /api/system/umgebung
+    let zugangLaufend = null;      // laufende Abfrage (Entprellung)
+
+    function zugangBereichAufbauen() {
+      const box = document.getElementById('upZugang');
+      if (!box) return;
+      const z = selectedRack?.zugang;
+      if (!z) { box.style.display = 'none'; return; }
+      box.style.display = 'block';
+
+      // "Warum frage ich das ueberhaupt?" - aus den Rack-Angaben, nicht
+      // erfunden. Wenn das Rack schweigt, steht auch nichts da.
+      const warum = [];
+      if (z.domainPflicht) warum.push('dieser Dienst braucht eine eigene Domain');
+      if (z.tlsPflicht) warum.push('er verlangt HTTPS');
+      if (z.proxyPflicht) warum.push('er läuft nur hinter einem Reverse-Proxy (gebunden an 127.0.0.1)');
+      const warumEl = document.getElementById('upZugangWarum');
+      if (warumEl) {
+        warumEl.textContent = warum.length
+          ? 'Warum gefragt wird: ' + warum.join(', ') + '.'
+          : 'Dieser Dienst macht keine Vorgaben zur Erreichbarkeit.';
+      }
+
+      // Modi nur die, die das Rack zulaesst - eine Auswahl anzubieten, die
+      // beim Absenden abgelehnt wird, ist eine Falle.
+      const modusEl = document.getElementById('upZugangModus');
+      if (modusEl) {
+        const NAMEN = {
+          public: 'öffentlich über Domain (Reverse-Proxy + Zertifikat)',
+          intern: 'nur intern (Tailscale/LAN)',
+          port: 'nackter Port ohne Domain',
+        };
+        const modi = Array.isArray(z.erlaubteModi) && z.erlaubteModi.length
+          ? z.erlaubteModi : ['public'];
+        modusEl.innerHTML = '';
+        for (const m of modi) {
+          const o = document.createElement('option');
+          o.value = m;
+          o.textContent = NAMEN[m] ?? m;
+          if (m === (z.standardModus ?? modi[0])) o.selected = true;
+          modusEl.appendChild(o);
+        }
+        modusEl.onchange = () => zugangDomainPruefen();
+      }
+
+      const domEl = document.getElementById('upZugangDomain');
+      if (domEl) {
+        domEl.oninput = () => {
+          clearTimeout(zugangLaufend);
+          zugangLaufend = setTimeout(zugangDomainPruefen, 400);
+        };
+      }
+      zugangDomainPruefen();
+    }
+
+    // Domain grob vorpruefen (dieselbe Regel wie serverseitig: keine IP, keine
+    // Punkte-Folgen, keine Pfade). Die Wahrheit steht am Server - das hier ist
+    // nur, damit nicht jeder Tippfehler erst nach dem Absenden auffaellt.
+    function zugangDomainGrob(dom) {
+      const d = String(dom ?? '').trim().toLowerCase();
+      if (!d) return { ok: false, leer: true };
+      if (d.length > 253 || d.length < 3) return { ok: false, text: 'Die Domain hat eine unplausible Länge.' };
+      if (d.includes('/') || d.includes('..') || d.includes(' ')) return { ok: false, text: 'Keine Pfade, Leerzeichen oder ".." in der Domain.' };
+      if (/^[0-9.]+$/.test(d)) return { ok: false, text: 'Eine nackte IP ist keine Domain — dafür lässt sich kein Zertifikat holen.' };
+      if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(d)) {
+        return { ok: false, text: 'Das sieht nicht wie ein Hostname aus (Beispiel: vault.example.de).' };
+      }
+      return { ok: true, domain: d };
+    }
+
+    // Umgebung fuer diese Domain holen. Ergebnis: was auf DIESEM Host moeglich
+    // ist - insbesondere, ob das DNS beim externen Anbieter liegt. Dann muss
+    // der Eintrag dort von Hand gemacht werden, und die Armory sagt das VOR
+    // dem Klick statt nach dem Fehlschlag.
+    async function zugangDomainPruefen() {
+      const z = selectedRack?.zugang;
+      if (!z) return;
+      const domEl = document.getElementById('upZugangDomain');
+      const hinweisEl = document.getElementById('upZugangDomainHinweis');
+      const umgEl = document.getElementById('upZugangUmgebung');
+      const befundEl = document.getElementById('upZugangBefund');
+      const fazitEl = document.getElementById('upZugangFazit');
+      const modusEl = document.getElementById('upZugangModus');
+      if (!domEl || !hinweisEl) return;
+
+      const modus = modusEl ? modusEl.value : (z.standardModus ?? 'public');
+      const grob = zugangDomainGrob(domEl.value);
+
+      // Pflichtfeld, wenn das Rack eine Domain verlangt und der Modus sie braucht.
+      const domainNoetig = z.domainPflicht === true && modus !== 'port';
+      if (grob.leer) {
+        hinweisEl.textContent = domainNoetig
+          ? 'Ohne Domain geht es bei diesem Dienst nicht weiter.'
+          : 'Ohne Domain wird der Dienst nur auf dem Port erreichbar.';
+        if (umgEl) umgEl.style.display = 'none';
+        return;
+      }
+      if (!grob.ok) {
+        hinweisEl.textContent = grob.text;
+        if (umgEl) umgEl.style.display = 'none';
+        return;
+      }
+
+      hinweisEl.textContent = 'Prüfe, was auf diesem Host für ' + grob.domain + ' möglich ist …';
+      try {
+        const antwort = await fetch('/api/system/umgebung?domain=' + encodeURIComponent(grob.domain), {
+          headers: { Accept: 'application/json' },
+        });
+        if (!antwort.ok) {
+          const grund = antwort.status === 403
+            ? 'Keine Berechtigung für die Umgebungsprüfung (Recht settings.read).'
+            : 'Umgebungsprüfung fehlgeschlagen (HTTP ' + antwort.status + ').';
+          hinweisEl.textContent = grund + ' Die Installation kann trotzdem laufen, die Erreichbarkeit ist dann Handarbeit.';
+          if (umgEl) umgEl.style.display = 'none';
+          return;
+        }
+        zugangUmgebung = await antwort.json();
+      } catch {
+        hinweisEl.textContent = 'Umgebungsprüfung nicht erreichbar. Die Installation kann trotzdem laufen, die Erreichbarkeit ist dann Handarbeit.';
+        if (umgEl) umgEl.style.display = 'none';
+        return;
+      }
+
+      hinweisEl.textContent = '';
+      if (!umgEl || !befundEl || !fazitEl) return;
+      umgEl.style.display = 'flex';
+      const u = zugangUmgebung;
+      const teile = [];
+      if (u.plesk?.vorhanden) teile.push('Plesk ' + (u.plesk.version ?? '(Version unbekannt)'));
+      if (u.proxy?.art) teile.push('Proxy: ' + u.proxy.art);
+      const dns = u.dns ?? {};
+      // Der wichtigste Satz im ganzen Dialog: wem gehoert das DNS?
+      if (dns.liegtBei === 'extern') {
+        teile.push('DNS beim externen Anbieter (' + (dns.nameserver?.[0] ?? 'unbekannt') + ')');
+      } else if (dns.liegtBei === 'plesk') {
+        teile.push('DNS in Plesk');
+      } else if (dns.liegtBei) {
+        teile.push('DNS: ' + dns.liegtBei);
+      }
+      befundEl.textContent = teile.length ? teile.join(' · ') : 'Umgebung nicht bestimmbar.';
+      fazitEl.textContent = u.fazit ?? '';
     }
 
     // --- Docker-Tab: Stand holen und anzeigen ------------------------------
@@ -2011,7 +2174,27 @@ function arsenalLabel(id) {
         // Servers, sondern die des Browsers.
         if (!rack) throw new Error('Bitte zuerst ein Rack auswählen.');
         if (rack.kind !== 'compose') throw new Error('Das gewählte Rack ist kein Compose-Stack.');
-        return { type: 'compose' };
+        // Erreichbarkeit (1.8.0): nur schicken, was der Betreiber WIRKLICH
+        // gesagt hat. Kein Default im Frontend - ob eine Domain noetig ist,
+        // entscheidet der Server aus dem Rack, nicht das Formular.
+        const quelle = { type: "compose" };
+        if (rack.zugang) {
+          const modusEl = document.getElementById('upZugangModus');
+          const domEl = document.getElementById('upZugangDomain');
+          const modus = modusEl?.value || rack.zugang.standardModus || null;
+          const dom = String(domEl?.value ?? '').trim().toLowerCase();
+          const grob = zugangDomainGrob(dom);
+          const domainNoetig = rack.zugang.domainPflicht === true && modus !== 'port';
+          if (domainNoetig && !grob.ok) {
+            throw new Error(grob.leer
+              ? 'Dieser Dienst braucht eine Domain — bitte oben eintragen.'
+              : grob.text);
+          }
+          if (dom && !grob.ok) throw new Error(grob.text);
+          if (modus) quelle.zugangModus = modus;
+          if (grob.ok) quelle.zugangDomain = grob.domain;
+        }
+        return quelle;
       }
       if (tab === 'github') {
         // GitHub-Rack (z.B. TeamSpeak 6): Repo und Dateiname stehen im Rack,
