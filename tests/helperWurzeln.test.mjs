@@ -184,3 +184,42 @@ exit 9
     assert.equal(aufrufe, 1, `useradd wurde ${aufrufe}x gerufen - nur Lock-Fehler duerfen wiederholt werden`);
   });
 });
+
+// --- sandbox-rw: die Unit muss am NAMEN gefunden werden ---------------------
+//
+// Live 2026-12-13: `sandbox-rw` rief `systemctl cat /etc/systemd/system/<unit>`
+// - systemctl kennt Units aber nur am Namen. Die Antwort war immer "Unit nicht
+// vorhanden", das Drop-in wurde nie geschrieben, und /opt/<name> blieb fuer die
+// Armory read-only. Der Fehler war alt (b07c74e), fiel aber nie auf, weil das
+// einzige Drop-in (/opt/nextcloud) von Hand gesetzt worden war.
+test('sandbox-rw findet die Unit ueber den Namen, nicht ueber den Pfad', () => {
+  mitAttrappe((dir) => {
+    // systemctl-Attrappe: nur "cat <name>" (ohne Schraegstrich) gilt als
+    // vorhanden - genau wie das echte systemctl.
+    const attrappe = path.join(dir, 'systemctl-attrappe');
+    fs.writeFileSync(attrappe, `#!/bin/bash
+if [[ "$1" == "cat" ]]; then
+  [[ "$2" == */* ]] && { echo "Unit $2 not found." >&2; exit 1; }
+  exit 0
+fi
+exit 0
+`, { mode: 0o755 });
+
+    // sandbox-rw verlangt /opt oder /srv. Das Verzeichnis wird sofort wieder
+    // entfernt - es dient nur als existierender Pfad fuer den Test, das Drop-in
+    // landet in der Attrappe (dir), nicht in /etc.
+    const ziel = '/opt/helfer-test-sandbox-' + process.pid;
+    fs.mkdirSync(ziel, { recursive: true });
+    let r;
+    try {
+      r = spawnSync('bash', [HELFER, 'sandbox-rw', 'game-armory.service', ziel], {
+        encoding: 'utf8',
+        env: { ...process.env, ARMORY_SYSTEMD_DIR: dir, ARMORY_SYSTEMCTL: attrappe },
+      });
+    } finally {
+      try { fs.rmSync(ziel, { recursive: true, force: true }); } catch { /* egal */ }
+    }
+    assert.equal(r.status, 0, `sandbox-rw haette durchlaufen muessen: ${r.stderr.trim()}`);
+    assert.doesNotMatch(r.stderr, /Unit nicht vorhanden/, 'Unit wurde ueber den Pfad gesucht statt am Namen');
+  });
+});

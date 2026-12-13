@@ -122,14 +122,20 @@ function fetchZaehler({ tag = '1.37.5' } = {}) {
 function mitSudoShim(fn) {
   const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vw-sudo-shim-'));
   const shim = path.join(shimDir, 'sudo');
+  // Der Shim spielt den ECHTEN Helfer fuer die Schritte, die der Compose-Zweig
+  // braucht. Er muss sie wirklich ausfuehren, nicht nur abnicken: seit
+  // 2026-12-13 gehen mkdir UND das Schreiben der Dateien ueber den Helfer
+  // (ProtectSystem=strict laesst den Panel-Prozess nicht nach /opt schreiben).
   fs.writeFileSync(shim, `#!/bin/bash
 printf "%s\\n" "$*" >> "${shimDir}/aufrufe.log"
-# Argumente nach "-n <helfer>" auswerten: nur mkdir-tree legt etwas an.
-if [[ "$*" == *"mkdir-tree"* ]]; then
-  for a in "$@"; do letzte="$a"; done
-  mkdir -p "$letzte" || exit 1
-  exit 0
-fi
+# letztes Argument ist immer der Pfad
+for a in "$@"; do letzte="$a"; done
+case "$*" in
+  *mkdir-tree-rw*) mkdir -p "$letzte" && exit 0 ;;
+  *mkdir-tree*)    mkdir -p "$letzte" && exit 0 ;;
+  *write-file*)    # sudo -n <helfer> write-file <user> <pfad> -> Pfad ist $5
+                   ziel="$5"; mkdir -p "$(dirname "$ziel")"; cat > "$ziel"; chmod 600 "$ziel"; exit 0 ;;
+esac
 exit 0
 `, { mode: 0o755 });
   const altPath = process.env.PATH;
@@ -254,7 +260,11 @@ test('legt das Ziel NICHT selbst an, sondern ueber mkdir-tree des Helfers', asyn
   const ende = quelle.indexOf('\nexport ', start + 10);
   const rumpf = quelle.slice(start, ende === -1 ? undefined : ende);
 
-  assert.match(rumpf, /'mkdir-tree'/, 'der Compose-Zweig muss mkdir-tree benutzen');
+  // mkdir-tree-rw, nicht mkdir-tree: der einfache Aufruf scheitert an
+  // ProtectSystem=strict ("Read-only file system"), weil er das Drop-in erst
+  // NACH dem mkdir setzt. Die -rw-Variante legt den Ordner ausserhalb der
+  // Sandbox an und setzt die Ausnahme danach.
+  assert.match(rumpf, /'mkdir-tree-rw'/, 'der Compose-Zweig muss mkdir-tree-rw benutzen (sandbox-fest)');
   assert.match(rumpf, /ensureUser\(/, 'ohne Service-User kein chown durch den Helfer');
   // Kein nacktes mkdir() auf workDir mehr: das war der Fehler.
   assert.doesNotMatch(rumpf, /await mkdir\(workDir/,

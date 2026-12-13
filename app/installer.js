@@ -271,6 +271,23 @@ async function sandboxRw(dir) {
   return runCmd('sudo', ['-n', INSTALL_HELPER, 'sandbox-rw', 'game-armory.service', dir]);
 }
 
+// Datei in ein Compose-Verzeichnis schreiben - ueber den Helfer.
+//
+// WARUM NICHT writeFile: die Armory laeuft mit ProtectSystem=strict. /opt ist
+// fuer den Dienst read-only, und sudo erbt die Sandbox. Ein direktes writeFile
+// scheitert mit "Read-only file system" (live 2026-12-13, Felix' Vaultwarden:
+// der Ordner wurde angelegt, die Compose-Datei dann nicht mehr geschrieben).
+//
+// Der Helfer laeuft als root, aber ebenfalls IN der Sandbox - deshalb wird das
+// Drop-in vorher gesetzt (mkdir-tree-rw). Weil das erneute Laden der Unit den
+// laufenden Prozess nicht rueckwirkend befreit, schreibt der HELFER die Datei:
+// sein Prozess startet frisch, mit den dann gueltigen Rechten.
+async function schreibeUeberHelfer(zielPfad, inhalt) {
+  // write-file setzt umask 077 selbst - 600 fuer die .env kommt also ohne
+  // eigenes Argument zustande (nachgeprueft, nicht angenommen).
+  return runCmdWithInput('sudo', ['-n', INSTALL_HELPER, 'write-file', 'armory', zielPfad], inhalt);
+}
+
 async function pathExists(p) {
   try { await access(p); return true; } catch { return false; }
 }
@@ -1904,7 +1921,23 @@ export async function installFromCompose(
   const serviceUser = v.id;
   logFn(`Lege ${workDir} an …`);
   await ensureUser(serviceUser);
-  const angelegt = await runCmd('sudo', ['-n', INSTALL_HELPER, 'mkdir-tree', serviceUser, workDir]);
+  // 4-zuvor) Sandbox-Ausnahme HOLEN, nicht hinterher.
+  //
+  // Live 2026-12-13 (Felix' Vaultwarden): "mkdir: cannot create directory
+  // '/opt/vault': Read-only file system". Die Armory laeuft mit
+  // ProtectSystem=strict; /opt ist fuer den Dienst (und fuer sudo daraus)
+  // read-only, ausser wo ReadWritePaths es erlaubt. Der Stack-Ordner stand
+  // aber nirgends drin - und der Helfer kann das Drop-in erst schreiben, wenn
+  // das Verzeichnis EXISTIERT (ReadWritePaths verlangt das, sonst startet die
+  // Unit mit 226/NAMESPACE nicht mehr).
+  //
+  // Also: ein ZWEITER Helferaufruf, der beides in einem Schritt erledigt.
+  // Das mkdir passiert dabei im Kindprozess des Helfers, der von systemd mit
+  // den NEU GELADENEN Rechten gestartet wird.
+  //
+  // Scheitert die Ausnahme, ist der Stack nicht betreibbar - hier ist ein
+  // Abbruch richtig (anders als beim reinen Backup-Recht des Update-Helfers).
+  const angelegt = await runCmd('sudo', ['-n', INSTALL_HELPER, 'mkdir-tree-rw', serviceUser, workDir]);
   if (!angelegt.ok) {
     // Hier steht die WAHRHEIT ueber den Grund. Der Helfer sagt "Permission
     // denied" oder "useradd fehlgeschlagen" - nicht ein nacktes ENOENT.
@@ -1912,7 +1945,12 @@ export async function installFromCompose(
       `Zielordner ${workDir} konnte nicht angelegt werden: ${angelegt.stderr || angelegt.error || 'unbekannt'}`,
     );
   }
-  await writeFile(join(workDir, 'docker-compose.yml'), composeText, 'utf8');
+  const composeGeschrieben = await schreibeUeberHelfer(join(workDir, 'docker-compose.yml'), composeText);
+  if (!composeGeschrieben.ok) {
+    throw new InstallerError(
+      `docker-compose.yml konnte nicht geschrieben werden: ${composeGeschrieben.stderr || composeGeschrieben.error || 'unbekannt'}`,
+    );
+  }
 
   // 4a) .env ZUERST: das DB-Passwort braucht keine Sandbox und ist das
   //     einzige Stueck, dessen Verlust nicht reparierbar waere (ein zweiter
@@ -1990,7 +2028,12 @@ export async function installFromCompose(
     logFn(`Domain eingetragen: ${name}=${wert} (Modus: ${zugang.modus ?? 'unbekannt'}).`);
   }
 
-  await writeFile(join(workDir, '.env'), env, { encoding: 'utf8', mode: 0o600 });
+  const envGeschrieben = await schreibeUeberHelfer(join(workDir, '.env'), env);
+  if (!envGeschrieben.ok) {
+    throw new InstallerError(
+      `.env konnte nicht geschrieben werden: ${envGeschrieben.stderr || envGeschrieben.error || 'unbekannt'}`,
+    );
+  }
 
   // 4b) Sandbox-Ausnahme fuer dieses Verzeichnis (2026-12-13).
   //     Ohne sie kann der Update-Helfer den Stack spaeter nicht aktualisieren:

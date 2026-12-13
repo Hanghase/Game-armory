@@ -63,7 +63,7 @@ fi
 
 usage() {
   echo "Usage: armory-install-helper <step> [args...]" >&2
-  echo "Steps: write-file | read-file | write-config | mkdir-tree | write-unit | mkdir-logdir | mkdir-statedir | touch-logfile | chown-tree | chown-file | useradd | daemon-reload | enable | backup-tar | replace-pack | extract-pack | extract-tarball | replace-tree | remove-tree | prune-backups | cleanup-path | sandbox-rw" >&2
+  echo "Steps: write-file | read-file | write-config | mkdir-tree | mkdir-tree-rw | write-unit | mkdir-logdir | mkdir-statedir | touch-logfile | chown-tree | chown-file | useradd | daemon-reload | enable | backup-tar | replace-pack | extract-pack | extract-tarball | replace-tree | remove-tree | prune-backups | cleanup-path | sandbox-rw" >&2
   exit 2
 }
 
@@ -189,9 +189,16 @@ case "$step" in
   write-file)
     id="${1:-}"; valid_id "$id" || { echo "Ungueltige ID" >&2; exit 2; }
     path="${2:-}"; valid_path "$path" || { echo "Ungueltiger Pfad" >&2; exit 2; }
+    # Compose-Stacks schreiben ihre Dateien in /opt/<name> oder /srv/<name>
+    # (2026-12-13, Vaultwarden). Feste Liste bleibt fuer die Spiel-Roots;
+    # zusaetzlich gilt path_in_allowed_root fuer eine Ebene unter /opt bzw.
+    # /srv - dieselbe Regel wie beim Anlegen. Kein Ausbrechen mit '..'.
     case "$path" in
       /opt/game-armory/*|/var/log/*|/opt/minecraft/*|/opt/7d2d/*|/opt/teamspeak6/*|/opt/satisfactory/*) ;;
-      *) echo "Pfad nicht erlaubt: $path" >&2; exit 3 ;;
+      *)
+        if ! path_in_allowed_root "$path"; then
+          echo "Pfad nicht erlaubt: $path" >&2; exit 3
+        fi ;;
     esac
     reject_symlink_path "$path"
     content="$(cat)"
@@ -217,7 +224,10 @@ case "$step" in
     path="${1:-}"; valid_path "$path" || { echo "Ungueltiger Pfad" >&2; exit 2; }
     case "$path" in
       /opt/game-armory/*|/var/log/*|/opt/minecraft/*|/opt/7d2d/*|/opt/teamspeak6/*) ;;
-      *) echo "Pfad nicht erlaubt: $path" >&2; exit 3 ;;
+      *)
+        if ! path_in_allowed_root "$path"; then
+          echo "Pfad nicht erlaubt: $path" >&2; exit 3
+        fi ;;
     esac
     [[ -f "$path" ]] || { echo "Keine regulaere Datei: $path" >&2; exit 4; }
     cat -- "$path"
@@ -639,6 +649,61 @@ case "$step" in
     done
     ;;
 
+  # Ordner anlegen UND Sandbox-Ausnahme holen - in EINEM Schritt.
+  #
+  # Live 2026-12-13 (Felix' Vaultwarden): die Armory laeuft mit
+  # ProtectSystem=strict, /opt ist fuer den Dienst read-only. `mkdir-tree`
+  # allein scheiterte deshalb mit "Read-only file system", obwohl der Helfer
+  # root ist - sudo erbt die Sandbox. Umgekehrt kann `sandbox-rw` das Drop-in
+  # erst schreiben, wenn der Ordner EXISTIERT (ReadWritePaths verlangt das,
+  # sonst startet die Unit mit 226/NAMESPACE nicht mehr). Henne und Ei.
+  #
+  # Loesung: das Verzeichnis wird von einem systemd-Scope angelegt, der NICHT
+  # unter der Sandbox der Armory laeuft (systemd-run ohne --scope-Erbschaft;
+  # der Prozess startet als Kind von PID 1). Erst DANN ist er existent, und
+  # das Drop-in kann greifen - fuer alle folgenden Schreibzugriffe (Compose,
+  # .env, Daten).
+  #
+  # Argumente: $1 = User, $2 = Verzeichnis (unter /opt/<name> oder /srv/<name>)
+  mkdir-tree-rw)
+    user="${1:-}"
+    dir="${2:-}"
+    valid_id "$user" || { echo "Ungueltige User-ID" >&2; exit 2; }
+    valid_path "$dir" || { echo "Ungueltiger Pfad" >&2; exit 2; }
+    path_in_allowed_root "$dir" || { echo "Pfad ausserhalb der erlaubten Roots ($ALLOWED_ROOTS): $dir" >&2; exit 3; }
+
+    if [[ ! -d "$dir" ]]; then
+      # Ausserhalb der Sandbox anlegen. `systemd-run` startet die Einheit als
+      # Kind von PID 1, also OHNE die ReadOnlyPaths des aufrufenden Dienstes.
+      if command -v systemd-run >/dev/null 2>&1; then
+        if ! /usr/bin/systemd-run --quiet --pipe --collect --wait \
+             /usr/bin/mkdir -p "$dir" 2>/dev/null; then
+          # Fallback: direkt versuchen (laeuft ausserhalb der Armory-Sandbox,
+          # z.B. wenn eine Bedienperson den Helfer von Hand ruft).
+          /usr/bin/mkdir -p "$dir" || { echo "Zielordner $dir konnte nicht angelegt werden" >&2; exit 5; }
+        fi
+      else
+        /usr/bin/mkdir -p "$dir" || { echo "Zielordner $dir konnte nicht angelegt werden" >&2; exit 5; }
+      fi
+    fi
+
+    # Eigentuemer setzen - ueber den Scope, weil chown auf ein Verzeichnis
+    # unter einem ro-Pfad ebenfalls scheitern wuerde.
+    if command -v systemd-run >/dev/null 2>&1; then
+      /usr/bin/systemd-run --quiet --pipe --collect --wait /usr/bin/chown "$user:$user" "$dir" 2>/dev/null \
+        || /usr/bin/chown "$user:$user" "$dir" || { echo "chown $user auf $dir fehlgeschlagen" >&2; exit 6; }
+      /usr/bin/systemd-run --quiet --pipe --collect --wait /usr/bin/chmod 755 "$dir" 2>/dev/null \
+        || /usr/bin/chmod 755 "$dir" || true
+    else
+      /usr/bin/chown "$user:$user" "$dir" || { echo "chown $user auf $dir fehlgeschlagen" >&2; exit 6; }
+      /usr/bin/chmod 755 "$dir" || true
+    fi
+
+    # Jetzt das Drop-in setzen - der Ordner existiert, systemd kann ihn laden.
+    "$0" sandbox-rw game-armory.service "$dir"
+    echo "mkdir-tree-rw ok $dir -> $user"
+    ;;
+
   daemon-reload)
     exec /usr/bin/systemctl daemon-reload
     ;;
@@ -685,7 +750,11 @@ case "$step" in
     # spaeter tauschen kann, waehrend die Unit weiter darauf verweist.
     [[ -L "$dir" ]] && { echo "Verzeichnis ist ein Symlink: $dir" >&2; exit 3; }
 
-    if ! "$SYSTEMCTL_BIN" cat "$SYSTEMD_DIR/$service" >/dev/null 2>&1; then
+    # systemctl kennt Units am NAMEN, nicht am Pfad. Mit "$SYSTEMD_DIR/$service"
+    # kam immer "Unit nicht vorhanden" zurueck, obwohl sie existiert - ein
+    ## Fehler, der nie auffiel, weil das Drop-in fuer /opt/nextcloud von Hand
+    # gesetzt wurde und der Helfer-Pfad nie live lief.
+    if ! "$SYSTEMCTL_BIN" cat "$service" >/dev/null 2>&1; then
       echo "Unit nicht vorhanden: $service" >&2; exit 3
     fi
 

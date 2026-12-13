@@ -99,9 +99,28 @@ async function mitFetch(opts, fn) {
   const ersatz = fetchErsatz(opts);
   globalThis.fetch = ersatz;
   const root = path.join(tmpRoot, `ziel${++zaehler}`);
+  // Helfer-Shim fuer diese Suite: der ECHTE Helfer lehnt Testverzeichnisse
+  // absichtlich ab ("Wegwerf-Verzeichnis wird nicht eingetragen") - eine
+  // Schutzregel aus dem Vorfall, bei dem ein Testlauf dem Panel die Sandbox-
+  // Ausnahme wegzog. Diese Regel bleibt; der Test spielt den Helfer deshalb
+  // selbst. Getestet wird hier der AUFRUF, nicht der Helfer (den decken
+  // tests/helperWurzeln.test.mjs und der Live-Lauf ab).
+  const shimDir = fs.mkdtempSync('/tmp/compose-shim-');
+  fs.writeFileSync(path.join(shimDir, 'sudo'), `#!/bin/bash
+for a in "$@"; do letzte="$a"; done
+case "$*" in
+  *mkdir-tree-rw*|*mkdir-tree*) mkdir -p "$letzte" && exit 0 ;;
+  *write-file*) mkdir -p "$(dirname "$5")"; cat > "$5"; chmod 600 "$5"; exit 0 ;;
+esac
+exit 0
+`, { mode: 0o755 });
+  const altPath = process.env.PATH;
+  process.env.PATH = shimDir + ':' + altPath;
   try {
     return await fn(root, ersatz);
   } finally {
+    process.env.PATH = altPath;
+    fs.rmSync(shimDir, { recursive: true, force: true });
     globalThis.fetch = orig;
   }
 }
@@ -269,6 +288,7 @@ test('der Stack-Pfad wird als Sandbox-Ausnahme eingetragen', async () => {
     // Meldung, die mit der Sandbox-Ausnahme nichts zu tun hat.
     fs.writeFileSync(shim, '#!/bin/bash\nprintf "%s\\n" "$*" >> "' + shimDir + '/aufrufe.log"\n'
       + 'if [[ "$*" == *mkdir-tree* ]]; then for a in "$@"; do letzte="$a"; done; mkdir -p "$letzte"; fi\n'
+      + 'if [[ "$*" == *write-file* ]]; then mkdir -p "$(dirname "$5")"; cat > "$5"; chmod 600 "$5"; fi\n'
       + 'exit 0\n', { mode: 0o755 });
     const altPath = process.env.PATH;
     process.env.PATH = shimDir + ':' + altPath;
@@ -301,6 +321,7 @@ test('ein Fehlschlag der Sandbox-Ausnahme bricht die Installation NICHT ab', asy
     // scheitert. Genau das ist der Fall, den der Test meint.
     fs.writeFileSync(shim, '#!/bin/bash\n'
       + 'if [[ "$*" == *mkdir-tree* ]]; then for a in "$@"; do letzte="$a"; done; mkdir -p "$letzte"; exit 0; fi\n'
+      + 'if [[ "$*" == *write-file* ]]; then mkdir -p "$(dirname "$5")"; cat > "$5"; exit 0; fi\n'
       + 'echo "boese" >&2\nexit 1\n', { mode: 0o755 });
     const altPath = process.env.PATH;
     process.env.PATH = shimDir + ':' + altPath;

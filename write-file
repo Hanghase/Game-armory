@@ -1,0 +1,28 @@
+# Vaultwarden - .env-Vorlage der Game-Armory
+#
+# Der Installer setzt VAULTWARDEN_VERSION, DOMAIN, VW_PORT, ADMIN_TOKEN und
+# SIGNUPS_ALLOWED aus dem, was beim Anlegen gewaehlt wurde. Die Werte hier sind
+# nur Platzhalter, damit die Datei ohne Handarbeit gueltig ist.
+#
+# WICHTIG: Diese Datei enthaelt das Admin-Token im KLARTEXT, sobald der
+# Installer sie geschrieben hat - deshalb Rechte 600 und nie ins Repo.
+
+# Image-Tag. Gepinnt, nicht "latest": ein Passwort-Manager soll nicht von
+# einem fremden `docker pull` eine neue Version bekommen.
+VAULTWARDEN_VERSION=1.37.5
+
+# Oeffentliche URL, inklusive https://. Muss zum vhost passen.
+DOMAIN=
+
+# Host-Port, auf dem der Proxy den Container erreicht (nur Loopback).
+VW_PORT=8222
+
+# Admin-Oberflaeche. Der Installer erzeugt einen Zufallswert.
+ADMIN_TOKEN=VaXwS9mdxOnfkU2wl4IIQbrloDq1VPN4CCTS1t4u
+
+# Keine offene Registrierung.
+SIGNUPS_ALLOWED=false
+
+DB_PASSWORD=oAUEybWy2BkezYwqupBHUswTqyLw
+
+IMMICH_VERSION=1.37.5
