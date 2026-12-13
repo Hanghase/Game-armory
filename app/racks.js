@@ -440,7 +440,11 @@ function validateRack(rack, filename, warnings) {
   // `kind` ist seit 2026-11-07 bekannt (game | service). Ohne den Eintrag hier
 // meldete jedes Rack "unbekannte Felder: kind (werden ignoriert)" - live
 // erlebt beim ersten Lauf, weil validateRack() das Feld selbst setzt.
-const KNOWN = new Set([...REQUIRED_FIELDS, 'kind', 'singleton', 'ports', 'eula', 'configFile', 'startScript', 'startArgs', 'saveDir', 'logFile', 'packMarkers', 'readyMarkers', 'configTemplate']);
+const KNOWN = new Set([...REQUIRED_FIELDS, 'kind', 'singleton', 'ports', 'eula', 'configFile', 'startScript', 'startArgs', 'saveDir', 'logFile', 'packMarkers', 'readyMarkers', 'configTemplate',
+  // 1.8.0 (2026-12-13): Erreichbarkeit. Dasselbe Muster wie bei `kind` oben -
+  // das Feld validiert wurde schon, nur hier fehlte der Eintrag, und jedes
+  // Rack meldete "zugang wird ignoriert". Genau den Fehler hatte `kind`.
+  'zugang']);
   const unknown = Object.keys(rack).filter((k) => !k.startsWith('$') && !KNOWN.has(k));
   if (unknown.length > 0) {
     warnings.push(`unbekannte Felder: ${unknown.join(', ')} (werden ignoriert)`);
