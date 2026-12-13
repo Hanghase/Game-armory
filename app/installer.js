@@ -20,7 +20,7 @@ import {
   mkdir, writeFile, readFile, rm, chmod, stat, access,
 } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { join, isAbsolute } from 'node:path';
 
 import { extractToTemp, extractTarballToTemp, replacePackContents, validatePackZip, PackError, listTarball } from './pack.js';
 import { getRack, getRacks, loadRacks } from './racks.js';
@@ -1834,15 +1834,45 @@ export async function installFromCompose(
   const composeName = rack.source?.composeAsset || 'docker-compose.yml';
   const envName = rack.source?.envAsset || 'example.env';
 
+  // 2b) Woher kommen die Dateien? (2026-12-13, Vaultwarden/1.8.0)
+  //
+  // Zwei Quellen, weil nicht jedes Projekt Compose-Dateien ausliefert:
+  //   'release'  - wie Immich: Datei liegt als Release-Asset.
+  //   'vorlage'  - wie Vaultwarden: das Projekt hat GAR KEINE Compose-Datei
+  //                (nachgemessen: docker-compose.yml im Tag -> 404), die
+  //                Vorlage liegt deshalb bei uns unter templates/<id>/.
+  //
+  // Der Unterschied ist keine Bequemlichkeit: bei 'vorlage' ist der Inhalt
+  // unsere Verantwortung (gepinnte Version, kein SIGNUPS_ALLOWED=true), und er
+  // kann beim Kunden nicht durch ein fremdes Update kippen.
+  const quelle = rack.source?.composeQuelle === 'vorlage' ? 'vorlage' : 'release';
+
   const hole = async (datei) => {
     const res = await fetch(base + datei, { headers: { 'User-Agent': 'game-armory/0.1' } });
     if (!res.ok) throw new InstallerError(`${datei} nicht ladbar (HTTP ${res.status}) für ${version}`);
     return res.text();
   };
 
-  logFn(`Hole ${composeName} und ${envName} für ${version} …`);
-  const composeText = await hole(composeName);
-  const envText = await hole(envName);
+  let composeText;
+  let envText;
+  if (quelle === 'vorlage') {
+    // Kein Netz: die Vorlage liegt neben dem Code. Sie wird mit der Armory
+    // versioniert - ein fehlendes Release-Asset kann uns hier nicht treffen.
+    const vorlagenWurzel = join(ARMORY_ROOT, 'templates', rack.id);
+    logFn(`Nehme Vorlage aus templates/${rack.id}/ (Version ${version}) …`);
+    try {
+      composeText = await readFile(join(vorlagenWurzel, composeName), 'utf8');
+      envText = await readFile(join(vorlagenWurzel, envName), 'utf8');
+    } catch (err) {
+      throw new InstallerError(
+        `Vorlage templates/${rack.id}/${composeName} bzw. ${envName} nicht lesbar: ${err.code || err.message}`,
+      );
+    }
+  } else {
+    logFn(`Hole ${composeName} und ${envName} für ${version} …`);
+    composeText = await hole(composeName);
+    envText = await hole(envName);
+  }
 
   // 3) Plausibilitaet der Compose, bevor sie auf die Platte geht. Eine leere
   //    oder HTML-Fehlerseite wuerde sonst als YAML gespeichert und der Fehler
@@ -1892,14 +1922,32 @@ export async function installFromCompose(
       + `(${sandbox.error || sandbox.stderr || 'unbekannt'}) - Image-Update wird voraussichtlich abbrechen.`);
   }
 
-  // Datenordner aus der .env anlegen, sonst legt docker sie als root an und
-  // der Stack laeuft spaeter mit falschen Besitzern.
+  // Datenordner anlegen, sonst legt docker sie als root an und der Stack
+  // laeuft spaeter mit falschen Besitzern.
+  //
+  // Zwei Quellen, weil die eine die andere nicht ersetzt (2026-12-13):
+  //   a) .env-Variablen wie UPLOAD_LOCATION - Projekte, die ihre Pfade
+  //      konfigurierbar machen (Immich).
+  //   b) ./-Bind-Mounts direkt aus der Compose-Datei - Projekte, deren Vorlage
+  //      den Pfad festschreibt (Vaultwarden: `./data:/data`).
+  //
+  // Vorher stand hier nur (a), fest auf Immichs Variablennamen. Bei
+  // Vaultwarden haette `data/` gefehlt: docker haette es als root angelegt,
+  // und der Tresor haette danach mit falschem Besitzer geschrieben.
+  const datenOrdner = new Set();
   for (const feld of ['UPLOAD_LOCATION', 'DB_DATA_LOCATION']) {
     const m = env.match(new RegExp(`^${feld}=(.*)$`, 'm'));
     const wert = m ? m[1].trim() : null;
-    if (wert && wert.startsWith('./')) {
-      await mkdir(join(workDir, wert.slice(2)), { recursive: true });
-    }
+    if (wert && wert.startsWith('./')) datenOrdner.add(wert.slice(2));
+  }
+  for (const m of composeText.matchAll(/^\s*-\s*["']?(\.\/[^:"'\s]+):[^\n]*$/gm)) {
+    datenOrdner.add(m[1].slice(2));
+  }
+  for (const ordner of datenOrdner) {
+    // Kein Ausbrechen aus dem Zielordner - die Compose-Datei kommt notfalls
+    // aus einem fremden Release.
+    if (ordner.includes('..') || isAbsolute(ordner)) continue;
+    await mkdir(join(workDir, ordner), { recursive: true });
   }
 
   logFn(`Stack angelegt: ${workDir} (${version}). Start erfolgt über den Docker-Helfer.`);

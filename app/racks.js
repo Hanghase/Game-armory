@@ -207,6 +207,73 @@ function validateRack(rack, filename, warnings) {
     }
   }
 
+  // 4b) zugang (2026-12-13, 1.8.0): Wie wird der Dienst erreichbar?
+  //
+  // Warum das Rack das wissen muss: bei einem Compose-Stack kann die Armory
+  // nicht raten, ob eine nackte IP mit Port reicht. Vaultwarden braucht HTTPS
+  // (WebCrypto im Browser), und dafuer eine Domain - sonst gibt es kein
+  // Zertifikat. Frage ich das nicht beim Rack ab, frage ich es beim Kunden
+  // jedes Mal von Hand.
+  //
+  // Optional: Bestands-Racks ohne `zugang` bleiben gueltig und werden beim
+  // Anlegen nicht gefragt.
+  if (rack.zugang !== undefined) {
+    const z = rack.zugang;
+    if (z === null || typeof z !== 'object' || Array.isArray(z)) {
+      fail(filename, 'zugang muss ein Objekt sein');
+    }
+    const erlaubt = ['domainPflicht', 'tlsPflicht', 'proxyPflicht', 'signups',
+      'erlaubteModi', 'standardModus', 'envVariable'];
+    for (const f of Object.keys(z)) {
+      if (!erlaubt.includes(f)) fail(filename, `zugang.${f} ist unbekannt (erlaubt: ${erlaubt.join(', ')})`);
+    }
+    if (typeof z.domainPflicht !== 'boolean') {
+      fail(filename, 'zugang.domainPflicht muss boolean sein');
+    }
+    for (const f of ['tlsPflicht', 'proxyPflicht']) {
+      if (z[f] !== undefined && typeof z[f] !== 'boolean') {
+        fail(filename, `zugang.${f} muss boolean sein (ist: ${JSON.stringify(z[f])})`);
+      }
+    }
+
+    const MODI = ['public', 'intern', 'port'];
+    if (z.signups !== undefined && z.signups !== null
+      && !['offen', 'nur-einladung', 'aus'].includes(z.signups)) {
+      fail(filename, `zugang.signups ungültig: ${JSON.stringify(z.signups)}`);
+    }
+    if (z.erlaubteModi !== undefined) {
+      if (!Array.isArray(z.erlaubteModi) || z.erlaubteModi.length === 0) {
+        fail(filename, 'zugang.erlaubteModi muss eine nicht-leere Liste sein');
+      }
+      for (const m of z.erlaubteModi) {
+        if (!MODI.includes(m)) fail(filename, `zugang.erlaubteModi enthält Unbekanntes: ${JSON.stringify(m)}`);
+      }
+      if (z.standardModus !== undefined && z.standardModus !== null
+        && !z.erlaubteModi.includes(z.standardModus)) {
+        fail(filename, `zugang.standardModus "${z.standardModus}" steht nicht in erlaubteModi`);
+      }
+    }
+    if (z.standardModus !== undefined && z.standardModus !== null && !MODI.includes(z.standardModus)) {
+      fail(filename, `zugang.standardModus ungültig: ${JSON.stringify(z.standardModus)}`);
+    }
+    if (z.envVariable !== undefined && z.envVariable !== null
+      && !/^[A-Z][A-Z0-9_]*$/.test(z.envVariable)) {
+      fail(filename, `zugang.envVariable muss ein Variablenname sein (A-Z, 0-9, _): ${JSON.stringify(z.envVariable)}`);
+    }
+
+    // Konsistenz: eine Domain-Pflicht ohne TLS-Pflicht gibt es nicht - eine
+    // Domain ohne Zertifikat hilft niemandem. Wer domainPflicht setzt, meint
+    // HTTPS.
+    if (z.domainPflicht === true && z.tlsPflicht === false) {
+      fail(filename, 'zugang.domainPflicht true mit tlsPflicht false ergibt keinen Sinn '
+        + '(eine Domain ohne Zertifikat loest das Problem nicht)');
+    }
+    // Und: TLS ohne Domain ist nur ueber einen Proxy moeglich.
+    if (z.tlsPflicht === true && z.domainPflicht !== true) {
+      fail(filename, 'zugang.tlsPflicht verlangt domainPflicht (ohne Domain kein Zertifikat)');
+    }
+  }
+
   // 5) Optionale Pfad-/Datei-Felder
   for (const f of ['configFile', 'startScript']) {
     if (rack[f] !== undefined && rack[f] !== null) {
@@ -304,6 +371,24 @@ function validateRack(rack, filename, warnings) {
         if (typeof src[f] !== 'string' || src[f].includes('/') || src[f].includes('..')) {
           fail(filename, `source.${f} muss ein Dateiname ohne Pfad sein`);
         }
+      }
+    }
+    // Woher kommt die Compose-Vorlage? (2026-12-13, Vaultwarden)
+    //
+    // Ohne diese Pruefung wuerde ein Tippfehler ("vorlge") im Installer
+    // stillschweigend als 'release' durchgehen - und dann versucht er, ein
+    // Release-Asset zu laden, das es bei Vaultwarden nie gab. Der Kunde
+    // saehe einen HTTP-404 statt einer klaren Ansage.
+    if (src.composeQuelle !== undefined && src.composeQuelle !== null
+      && !['release', 'vorlage'].includes(src.composeQuelle)) {
+      fail(filename, `source.composeQuelle muss 'release' oder 'vorlage' sein (ist: ${JSON.stringify(src.composeQuelle)})`);
+    }
+    // 'vorlage' heisst: die Dateien liegen bei uns unter templates/<id>/.
+    // Dafuer muss die Rack-Kennung ein reiner Bezeichner sein - sonst koennte
+    // sie aus templates/ herauszeigen.
+    if (src.composeQuelle === 'vorlage') {
+      if (!/^[a-z0-9][a-z0-9-]*$/.test(rack.id)) {
+        fail(filename, `source.composeQuelle 'vorlage' verlangt eine einfache Rack-Kennung (ist: ${JSON.stringify(rack.id)})`);
       }
     }
     // defaultRoot ist fuer Compose-Racks bereits oben geprueft (Schritt 4).

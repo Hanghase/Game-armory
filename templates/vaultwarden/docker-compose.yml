@@ -1,0 +1,64 @@
+# Vaultwarden - Compose-Vorlage der Game-Armory (2026-12-13)
+#
+# Warum diese Datei HIER liegt und nicht bei Vaultwarden:
+# dani-garcia/vaultwarden liefert keine Compose-Datei aus - weder als
+# Release-Asset (alle Releases: assets: []) noch im Repo (nachgemessen:
+# docker/docker-compose.yml -> HTTP 404 in 1.37.5, docker-compose.yml ->
+# 404, docker/docker-compose.yaml -> 404). Die offizielle Anleitung ist ein
+# `docker run` in der README.
+#
+# Deshalb gibt es keinen "Release-Abruf" wie bei Immich. Die Vorlage gepflegt
+# im Armory-Repo bedeutet auch: keine Ueberraschung durch ein fremdes Update.
+# Wer sie aendert, aendert sie hier.
+#
+# Drei Dinge sind ABSICHTLICH anders als in der Vaultwarden-README:
+#
+#   1. GEpinnte Version statt :latest. Bei einem Passwort-Manager zieht
+#      `latest` die Version unter den Daten weg, sobald jemand `pull` sagt.
+#      Das Armory-Update kann den Tag bewusst anheben - ungeplant passiert es
+#      nicht. ${VAULTWARDEN_VERSION} setzt der Installer aus dem Release-Tag.
+#
+#   2. SIGNUPS_ALLOWED=false. Die README-Vorlage laesst es offen (Default
+#      true). Ein oeffentlich erreichbarer Vaultwarden, auf dem sich jeder ein
+#      Konto anlegen kann, ist kein Passwort-Tresor. Der erste Account wird
+#      ueber das Admin-Panel oder einen bewusst gesetzten INVITATION_ORG
+#      angelegt.
+#
+#   3. ADMIN_TOKEN ist Pflicht, nicht optional. Ohne ihn ist die
+#      /admin-Oberflaeche gar nicht erreichbar - dann kommt niemand an
+#      Benutzerverwaltung und Backup-Optionen. Der Installer erzeugt ihn
+#      zufaellig, er steht NIE in dieser Datei und nie im Chat.
+#
+# Kein Container-IP-Pinning, kein Netzwerk-Modus "host", keine Ports auf
+# 0.0.0.0: der Container hoert nur auf Loopback, der Reverse-Proxy davor
+# (Plesk-vhost) ist der einzige Weg nach draussen.
+
+services:
+  vaultwarden:
+    image: vaultwarden/server:${VAULTWARDEN_VERSION}
+    container_name: vw-app
+    restart: unless-stopped
+    environment:
+      # Oeffentliche URL - muss zum vhost passen, sonst baut Vaultwarden
+      # Links auf die falsche Adresse (und der Web-Vault laedt nicht).
+      DOMAIN: "${DOMAIN}"
+      # Kein offener Registrieren-Knopf.
+      SIGNUPS_ALLOWED: "${SIGNUPS_ALLOWED}"
+      # Admin-Oberflaeche: Token ist Pflicht (siehe oben).
+      ADMIN_TOKEN: "${ADMIN_TOKEN}"
+      # Standardsprache der Oberflaeche.
+      DEFAULT_LANGUAGE: "de"
+      # Zeit fuer den Backup-Zeitstempel im Admin-Panel.
+      TZ: "Europe/Berlin"
+      # Push-Benachrichtigungen sind aus, solange kein Push-Proxy laeuft.
+      # Wer einen hat, setzt PUSH_ENABLED=true und PUSH_INSTALLATION_ID/KEY hier.
+      PUSH_ENABLED: "false"
+    volumes:
+      # Alle Tresore, Anhaenge und der Schluessel liegen hier. Das ist der
+      # Ordner, der ins Backup MUSS - ohne ihn ist der Server leer.
+      - ./data:/data
+    ports:
+      # Nur Loopback: der Reverse-Proxy davor macht HTTPS. Ohne die
+      # 127.0.0.1-Bindung waere der Web-Vault auf jedem Interface offen -
+      # ohne TLS, und Browser verweigern WebCrypto darueber.
+      - "127.0.0.1:${VW_PORT}:80"

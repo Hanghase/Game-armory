@@ -1,0 +1,38 @@
+{
+  "$schema": "./rack.schema.json",
+  "kind": "compose",
+  "id": "vaultwarden",
+  "name": "Vaultwarden",
+  "description": "Passwort-Tresor als selbst gehosteter Bitwarden-kompatibler Dienst - Compose-Stack mit eigener Domain",
+  "icon": "service",
+  "tier": "premium",
+  "licenseRequired": false,
+  "singleton": true,
+  "installMethod": "compose",
+  "defaultRoot": "/opt",
+  "source": {
+    "type": "compose",
+    "projectId": null,
+    "repo": "dani-garcia/vaultwarden",
+    "image": "vaultwarden/server",
+    "composeAsset": "docker-compose.yml",
+    "envAsset": "example.env",
+    "versionPattern": "^v?[0-9]+\\.[0-9]+\\.[0-9]+$",
+    "composeQuelle": "vorlage"
+  },
+  "zugang": {
+    "domainPflicht": true,
+    "tlsPflicht": true,
+    "proxyPflicht": true,
+    "signups": "aus",
+    "erlaubteModi": [
+      "public",
+      "intern"
+    ],
+    "standardModus": "public",
+    "envVariable": "DOMAIN"
+  },
+  "ports": {
+    "web": 8222
+  }
+}

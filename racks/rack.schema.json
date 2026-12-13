@@ -222,6 +222,18 @@
             "null"
           ],
           "description": "Container-Image, falls die Vorlage auf ein festes Image zeigt statt auf ein Repo."
+        },
+        "composeQuelle": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "release",
+            "vorlage",
+            null
+          ],
+          "description": "Woher die Compose-Vorlage kommt. 'release' = Release-Asset des Projekts (Immich). 'vorlage' = Dateien aus templates/<rack-id>/ im Armory-Repo, versioniert mit der Armory (Vaultwarden liefert gar keine Compose-Datei aus). Standard: 'release'."
         }
       }
     },
@@ -280,6 +292,73 @@
       ],
       "default": "game",
       "description": "Art des Racks: \"game\" installiert ein Spiel, \"service\" verwaltet einen bereits laufenden Dienst (z.B. Nextcloud im Docker-Stack), \"compose\" legt einen neuen Compose-Stack aus einem GitHub-Release an. Fehlt das Feld, gilt \"game\"."
+    },
+    "zugang": {
+      "type": "object",
+      "description": "Wie dieser Stack erreichbar gemacht werden muss. Das Rack sagt, WAS der Dienst braucht und was beim Anlegen gefragt werden MUSS - die konkrete Domain waehlt der Betreiber. Ohne dieses Feld wird nichts gefragt (Bestands-Racks bleiben gueltig).",
+      "additionalProperties": false,
+      "required": [
+        "domainPflicht"
+      ],
+      "properties": {
+        "domainPflicht": {
+          "type": "boolean",
+          "description": "true = ohne eigene Domain unbrauchbar (Vaultwarden: WebCrypto verlangt HTTPS, ohne Domain kein Zertifikat). false = laeuft auch auf einer nackten IP mit Port."
+        },
+        "tlsPflicht": {
+          "type": "boolean",
+          "description": "true = der Dienst verweigert sich ohne HTTPS. Bei Vaultwarden ist das der Web-Vault; die Bitwarden-Clients reden auch anders, der Browser nicht."
+        },
+        "proxyPflicht": {
+          "type": "boolean",
+          "description": "true = der Dienst spricht nur ueber einen Reverse-Proxy (gebunden auf 127.0.0.1, ohne Proxy von aussen nicht erreichbar)."
+        },
+        "signups": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "offen",
+            "nur-einladung",
+            "aus",
+            null
+          ],
+          "description": "Wer darf ein Konto anlegen? 'aus' bei Diensten, die der Betreiber allein nutzt (Vaultwarden: SIGNUPS_ALLOWED=false). Wird beim Anlegen in die .env geschrieben."
+        },
+        "erlaubteModi": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "public",
+              "intern",
+              "port"
+            ]
+          },
+          "description": "Welche Erreichbarkeit das Rack zulaesst. 'public' = Domain ueber Proxy, 'intern' = nur Tailscale/LAN, 'port' = nackter Port."
+        },
+        "standardModus": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "public",
+            "intern",
+            "port",
+            null
+          ],
+          "description": "Welcher Modus beim Anlegen vorausgewaehlt ist."
+        },
+        "envVariable": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Name der Variable, die die oeffentliche URL bekommt (z.B. 'DOMAIN' bei Vaultwarden). Wird beim Anlegen geschrieben, damit der Dienst seine eigenen Links richtig baut."
+        }
+      }
     }
   }
 }

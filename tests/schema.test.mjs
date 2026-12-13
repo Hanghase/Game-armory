@@ -35,6 +35,9 @@ const CODE_FELDER = [
   'singleton', 'ports', 'eula', 'configFile', 'startScript',
   'startArgs', 'saveDir', 'logFile', 'packMarkers', 'readyMarkers',
   'configTemplate',
+  // 1.8.0: Erreichbarkeit. Ein Compose-Stack wie Vaultwarden kann nicht ohne
+  // Domain leben - das Rack muss sagen duerfen, was es braucht.
+  'zugang',
 ];
 
 test('jedes Feld, das der Code kennt, steht auch im Schema', async () => {
