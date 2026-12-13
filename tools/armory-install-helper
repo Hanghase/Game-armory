@@ -7,7 +7,19 @@ set -euo pipefail
 SWORDS_DIR="/opt/game-armory/swords"
 # Erlaubte Game-Roots (Multi-Game). Neue Spiele hier ergaenzen.
 MINECRAFT_ROOT="/opt/minecraft"
-ALLOWED_ROOTS="/opt/minecraft /opt/7d2d /opt/teamspeak6 /opt/satisfactory"
+# Erlaubte Wurzeln fuer Installationsziele.
+#
+# 2026-12-13 erweitert: bis hierhin standen nur die vier Spiel-Roots drin. Ein
+# Compose-Stack (Vaultwarden) baut sein Ziel aber als <defaultRoot>/<id>, und
+# defaultRoot ist bei Diensten /opt oder /srv - jeder Stack ausserhalb von
+# /opt/minecraft & Co. waere an "Pfad ausserhalb der erlaubten Roots"
+# gescheitert. sandbox-rw erlaubt diese beiden Wurzeln laengst; hier fehlten sie.
+#
+# Nicht /opt selbst, sondern /opt/<name> und /srv/<name>: der Pfad muss
+# mindestens eine Ebene unter der Wurzel liegen (siehe path_in_allowed_root),
+# sonst koennte ein Aufruf "mkdir-tree /opt" das ganze Verzeichnis uebernehmen.
+ALLOWED_BASE_ROOTS="/opt/minecraft /opt/7d2d /opt/teamspeak6 /opt/satisfactory"
+ALLOWED_ROOTS="$ALLOWED_BASE_ROOTS"
 
 # Prueft, ob ein Pfad unter einem der erlaubten Roots liegt.
 path_in_allowed_root() {
@@ -15,6 +27,15 @@ path_in_allowed_root() {
   for r in $ALLOWED_ROOTS; do
     case "$p" in "$r"/*) return 0 ;; esac
   done
+  # Zusaetzlich: eine Ebene unter /opt oder /srv, fuer Container-Stacks
+  # (/opt/vaultwarden, /srv/immich). NICHT /opt selbst und nicht /opt/..
+  case "$p" in
+    /opt/?*|/srv/?*)
+      case "$p" in
+        */../*|*/..) return 1 ;;
+      esac
+      return 0 ;;
+  esac
   return 1
 }
 # Wurzel fuer Drop-ins und das systemctl-Binary - UEBERSCHREIBBAR nur fuer Tests.

@@ -113,6 +113,35 @@ function fetchZaehler({ tag = '1.37.5' } = {}) {
   return f;
 }
 
+// sudo-Shim: spielt den Install-Helfer, ohne echte Rechte zu brauchen.
+//
+// Grund: seit der Korrektur vom 2026-12-13 legt installFromCompose sein Ziel
+// ueber `mkdir-tree` des Helfers an (armory darf in /opt nicht mkdir). Im Test
+// kann weder armory noch root den Wegwerfordner unter /opt anlegen - der Shim
+// tut genau das, was der echte Helfer taete: Verzeichnis anlegen.
+function mitSudoShim(fn) {
+  const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vw-sudo-shim-'));
+  const shim = path.join(shimDir, 'sudo');
+  fs.writeFileSync(shim, `#!/bin/bash
+printf "%s\\n" "$*" >> "${shimDir}/aufrufe.log"
+# Argumente nach "-n <helfer>" auswerten: nur mkdir-tree legt etwas an.
+if [[ "$*" == *"mkdir-tree"* ]]; then
+  for a in "$@"; do letzte="$a"; done
+  mkdir -p "$letzte" || exit 1
+  exit 0
+fi
+exit 0
+`, { mode: 0o755 });
+  const altPath = process.env.PATH;
+  process.env.PATH = shimDir + ':' + altPath;
+  return (async () => {
+    try { return await fn(shimDir); } finally {
+      process.env.PATH = altPath;
+      fs.rmSync(shimDir, { recursive: true, force: true });
+    }
+  })();
+}
+
 let zaehler = 0;
 async function mitFetch(fn, opts) {
   const orig = globalThis.fetch;
@@ -128,9 +157,9 @@ async function mitFetch(fn, opts) {
 
 test('Installer nimmt die Vorlage aus templates/ und laedt KEIN Release-Asset', async () => {
   await mitFetch(async (root, ersatz) => {
-    const res = await installFromCompose({
+    const res = await mitSudoShim(() => installFromCompose({
       id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack: rackFuer(root),
-    });
+    }));
 
     assert.deepEqual(ersatz.dateiAufrufe, [],
       'bei composeQuelle=vorlage darf keine Datei von GitHub geholt werden');
@@ -147,10 +176,10 @@ test('Installer nimmt die Vorlage aus templates/ und laedt KEIN Release-Asset', 
 test('Installer bricht klar ab, wenn die Vorlage fehlt (kein stiller 404)', async () => {
   await mitFetch(async (root) => {
     await assert.rejects(
-      () => installFromCompose({
+      () => mitSudoShim(() => installFromCompose({
         id: 'gibtesnicht', name: 'X', port: 8223,
         rack: { ...rackFuer(root), id: 'gibtesnicht' },
-      }),
+      })),
       (err) => /Vorlage templates\/gibtesnicht\//.test(err.message),
       'Meldung muss den fehlenden Vorlagenpfad nennen',
     );
@@ -162,11 +191,11 @@ test('Installer bricht klar ab, wenn die Vorlage fehlt (kein stiller 404)', asyn
 test('Domain und Modus landen in der .env, die Modus-Angabe im Log', async () => {
   await mitFetch(async (root) => {
     const zeilen = [];
-    const res = await installFromCompose({
+    const res = await mitSudoShim(() => installFromCompose({
       id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack: rackFuer(root),
       zugang: { modus: 'public', domain: 'vault.example.de' },
       log: (l) => zeilen.push(l),
-    });
+    }));
     const env = await readFile(path.join(res.workDir, '.env'), 'utf8');
 
     assert.match(env, /^DOMAIN=https:\/\/vault\.example\.de$/m,
@@ -184,10 +213,10 @@ test('Domain und Modus landen in der .env, die Modus-Angabe im Log', async () =>
 
 test('.env hat Rechte 600 - sie enthaelt das Admin-Token im Klartext', async () => {
   await mitFetch(async (root) => {
-    const res = await installFromCompose({
+    const res = await mitSudoShim(() => installFromCompose({
       id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack: rackFuer(root),
       zugang: { modus: 'public', domain: 'vault.example.de' },
-    });
+    }));
     const rechte = fs.statSync(path.join(res.workDir, '.env')).mode & 0o777;
     assert.equal(rechte, 0o600, `erwartet 600, ist ${rechte.toString(8)}`);
   });
@@ -195,12 +224,57 @@ test('.env hat Rechte 600 - sie enthaelt das Admin-Token im Klartext', async () 
 
 test('ohne Erreichbarkeits-Wahl wird KEINE Domain erfunden', async () => {
   await mitFetch(async (root) => {
-    const res = await installFromCompose({
+    const res = await mitSudoShim(() => installFromCompose({
       id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack: rackFuer(root),
-    });
+    }));
     const env = await readFile(path.join(res.workDir, '.env'), 'utf8');
     // Die Vorlage hat einen Beispielwert - der muss stehen bleiben duerfen,
     // aber er darf nicht so aussehen, als haette jemand gewaehlt.
     assert.doesNotMatch(env, /vault\.example\.de/, 'kein erfundener Domain-Wert');
+  });
+});
+
+// --- 4) Das Zielverzeichnis entsteht ueber den Helfer, nicht per mkdir() -----
+//
+// Live-Fehler 2026-12-13 (erstes echtes Vaultwarden durch Felix): der
+// Compose-Zweig rief `mkdir()` als User armory auf, der in /opt nichts anlegen
+// darf. Meldung: "ENOENT: mkdir '/opt/vault'" - das Gegenteil von
+// "Permission denied", weil Node fehlende Rechte im parents-Zweig als ENOENT
+// meldet. Und ein vorhandenes Zielverzeichnis waere still ueberschrieben
+// worden.
+//
+// Getestet wird die FUNKTION: dass der Weg ueber den Helfer geht, ist an
+// dieser Stelle keine Formsache - nur er laeuft als root und setzt den
+// Eigentuemer richtig.
+
+test('legt das Ziel NICHT selbst an, sondern ueber mkdir-tree des Helfers', async () => {
+  const quelle = await readFile(path.join(REPO, 'app', 'installer.js'), 'utf8');
+  const start = quelle.indexOf('export async function installFromCompose');
+  assert.ok(start !== -1, 'installFromCompose nicht gefunden');
+  const ende = quelle.indexOf('\nexport ', start + 10);
+  const rumpf = quelle.slice(start, ende === -1 ? undefined : ende);
+
+  assert.match(rumpf, /'mkdir-tree'/, 'der Compose-Zweig muss mkdir-tree benutzen');
+  assert.match(rumpf, /ensureUser\(/, 'ohne Service-User kein chown durch den Helfer');
+  // Kein nacktes mkdir() auf workDir mehr: das war der Fehler.
+  assert.doesNotMatch(rumpf, /await mkdir\(workDir/,
+    'workDir darf nicht mehr direkt per mkdir() entstehen - armory darf das nicht');
+});
+
+test('ein vorhandenes Zielverzeichnis bricht ab, bevor etwas geschrieben wird', async () => {
+  await mitFetch(async (root) => {
+    const ziel = path.join(root, 'vaultwarden');
+    fs.mkdirSync(ziel, { recursive: true });
+    fs.writeFileSync(path.join(ziel, 'wertvoll.txt'), 'nicht anfassen');
+
+    await assert.rejects(
+      () => installFromCompose({
+        id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack: rackFuer(root),
+        zugang: { modus: 'public', domain: 'vault.example.de' },
+      }),
+      /existiert bereits/,
+    );
+    // Die vorhandene Datei muss unberuehrt sein.
+    assert.equal(fs.readFileSync(path.join(ziel, 'wertvoll.txt'), 'utf8'), 'nicht anfassen');
   });
 });

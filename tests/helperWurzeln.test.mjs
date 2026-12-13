@@ -1,0 +1,106 @@
+// Test: der Install-Helfer darf Ziele unter /opt/<name> und /srv/<name> anlegen.
+//
+// Anlass 2026-12-13, live: Felix' erster Vaultwarden-Versuch scheiterte an
+// "Pfad ausserhalb der erlaubten Roots (/opt/minecraft /opt/7d2d
+// /opt/teamspeak6 /opt/satisfactory)". Die Liste war fuer Spiel-Server
+// geschrieben - ein Compose-Stack baut sein Ziel aber als /opt/<id>.
+//
+// Zwei Richtungen muessen stimmen, und die zweite ist die gefaehrliche:
+//   * /opt/vaultwarden muss durchgehen  (sonst kann kein Stack installiert werden)
+//   * /opt selbst darf NICHT durchgehen (sonst uebernimmt ein Aufruf das
+//     ganze Verzeichnis samt fremder Programme)
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const HELFER = path.resolve(import.meta.dirname, '..', 'tools', 'armory-install-helper');
+
+// In einer Wegwerf-Wurzel laufen lassen, damit nichts ECHTES entsteht.
+function mitAttrappe(fn) {
+  // MUSS unter /tmp oder /var/tmp liegen: der Helfer prueft seinen eigenen
+  // ARMORY_SYSTEMD_DIR (Wegwerf-Muster gegen echte Drop-ins). os.tmpdir() ist
+  // in dieser Umgebung der Workspace - und faellt durch die Pruefung, wodurch
+  // JEDER Aufruf abbricht und der Test aus dem falschen Grund gruen wird.
+  const dir = fs.mkdtempSync('/tmp/helfer-wurzel-');
+  try { return fn(dir); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+// Frage den Helfer, ob er einen Pfad akzeptiert - ohne ihn anzulegen.
+// `mkdir-tree` legt wirklich an, deshalb wird hier ein Pfad uebergeben, dessen
+// Eltern es gibt: das Ergebnis "ok" ist der Beweis, dass die Root akzeptiert
+// wurde. Fuer die Ablehnungsfaelle passiert nichts, weil der Helfer vorher
+// abbricht.
+// Gibt zurueck, ob der PFAD-CHECK durchgelassen hat - und zwar aus dem
+// richtigen Grund.
+//
+// Vorher stand hier `ok = !/nicht erlaubt/`, also "alles ausser DIESER Meldung
+// ist Erfolg". Damit war der Test blind fuer jede andere Ablehnung: der Helfer
+// brach in Wahrheit an seiner eigenen Test-Wurzel ab
+// ("ARMORY_SYSTEMD_DIR muss unter /tmp liegen"), und /opt/.. galt als
+// akzeptiert. Beweis dafuer, dass ein Test aus dem falschen Grund gruen sein
+// kann - jetzt wird der erwartete Grund verlangt.
+//
+// Der Helfer endet bei gueltigem Pfad mit "chown: invalid user" (der Testuser
+// existiert nicht) - das ist der Beweis, dass der PFAD akzeptiert wurde.
+function wurzelAkzeptiert(pfad, dir) {
+  const r = spawnSync('bash', [HELFER, 'mkdir-tree', 'testuser', pfad], {
+    encoding: 'utf8',
+    env: { ...process.env, ARMORY_SYSTEMD_DIR: dir, ARMORY_SYSTEMCTL: path.join(dir, 'sc') },
+  });
+  const stderr = r.stderr || '';
+  // Ein Abbruch aus einem ANDEREN Grund ist weder Ja noch Nein - sondern ein
+  // kaputter Test. Das muss laut sein.
+  const fremdGrund = /ARMORY_SYSTEMD_DIR muss/.test(stderr);
+  if (fremdGrund) throw new Error(`Test-Attrappe falsch aufgesetzt: ${stderr.trim()}`);
+  return {
+    ok: /invalid user/.test(stderr),
+    abgelehnt: /ausserhalb der erlaubten Roots|Ungueltiger Pfad|nicht erlaubt/i.test(stderr),
+    stderr,
+  };
+}
+
+test('der Helfer kennt /opt/<name> als Ziel (Compose-Stacks)', () => {
+  mitAttrappe((dir) => {
+    const r = wurzelAkzeptiert('/opt/gibt-es-nicht-xyz', dir);
+    assert.ok(r.ok, `Pfad unter /opt wurde abgelehnt: ${r.stderr.trim()}`);
+  });
+});
+
+test('der Helfer kennt /srv/<name> als Ziel', () => {
+  mitAttrappe((dir) => {
+    const r = wurzelAkzeptiert('/srv/gibt-es-nicht-xyz', dir);
+    assert.ok(r.ok, `Pfad unter /srv wurde abgelehnt: ${r.stderr.trim()}`);
+  });
+});
+
+test('die alten Spiel-Roots gehen weiter', () => {
+  mitAttrappe((dir) => {
+    for (const p of ['/opt/minecraft/xyz', '/opt/7d2d/xyz', '/opt/teamspeak6/xyz', '/opt/satisfactory/xyz']) {
+      assert.ok(wurzelAkzeptiert(p, dir).ok, `${p} wurde abgelehnt`);
+    }
+  });
+});
+
+test('/opt SELBST wird abgelehnt - nicht das ganze Verzeichnis uebernehmen', () => {
+  mitAttrappe((dir) => {
+    for (const p of ['/opt', '/srv', '/opt/', '/etc', '/root', '/opt/../etc']) {
+      const r = wurzelAkzeptiert(p, dir);
+      assert.ok(!r.ok, `"${p}" wurde akzeptiert - das darf nicht sein (${r.stderr.trim()})`);
+      assert.ok(r.abgelehnt, `"${p}" wurde aus einem unerwarteten Grund abgelehnt: ${r.stderr.trim()}`);
+    }
+  });
+});
+
+test('Pfade mit ".." werden abgelehnt, auch unter /opt', () => {
+  mitAttrappe((dir) => {
+    for (const p of ['/opt/..', '/opt/a/../../etc', '/opt/../etc/passwd']) {
+      const r = wurzelAkzeptiert(p, dir);
+      assert.ok(!r.ok, `"${p}" wurde akzeptiert (${r.stderr.trim()})`);
+      assert.ok(r.abgelehnt, `"${p}" wurde aus einem unerwarteten Grund abgelehnt: ${r.stderr.trim()}`);
+    }
+  });
+});

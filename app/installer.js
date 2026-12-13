@@ -1881,9 +1881,37 @@ export async function installFromCompose(
     throw new InstallerError(`${composeName} sieht nicht nach einer Compose-Datei aus (kein "services:").`);
   }
 
+  // 3b) Zielverzeichnis: NIE ein vorhandenes ueberschreiben.
+  //
+  // Live-Fehler 2026-12-13 (Felix, erstes echtes Vaultwarden): der Zweig rief
+  // hier `mkdir()` auf - als User armory, der in /opt nichts anlegen darf. Die
+  // Meldung war "ENOENT: no such file or directory, mkdir '/opt/vault'", also
+  // das Gegenteil der Wahrheit (Permission denied). Und ein vorhandener Ordner
+  // waere still ueberschrieben worden.
+  //
+  // Der Service-Zweig macht es seit jeher richtig: ensureUser + mkdir-tree
+  // ueber den Install-Helfer. Hier fehlte beides - nicht "falsch", sondern
+  // schlicht nie gebraucht, weil der einzige Compose-Test unter einem
+  // Test-Account lief.
+  if (await pathExists(workDir)) {
+    throw new InstallerError(
+      `Zielordner existiert bereits: ${workDir}. Ein bestehendes Verzeichnis wird nie überschrieben - `
+      + 'bitte vorher entfernen oder einen anderen Pfad waehlen.',
+    );
+  }
+
   // 4) Jetzt erst anfassen.
+  const serviceUser = v.id;
   logFn(`Lege ${workDir} an …`);
-  await mkdir(workDir, { recursive: true });
+  await ensureUser(serviceUser);
+  const angelegt = await runCmd('sudo', ['-n', INSTALL_HELPER, 'mkdir-tree', serviceUser, workDir]);
+  if (!angelegt.ok) {
+    // Hier steht die WAHRHEIT ueber den Grund. Der Helfer sagt "Permission
+    // denied" oder "useradd fehlgeschlagen" - nicht ein nacktes ENOENT.
+    throw new InstallerError(
+      `Zielordner ${workDir} konnte nicht angelegt werden: ${angelegt.stderr || angelegt.error || 'unbekannt'}`,
+    );
+  }
   await writeFile(join(workDir, 'docker-compose.yml'), composeText, 'utf8');
 
   // 4a) .env ZUERST: das DB-Passwort braucht keine Sandbox und ist das

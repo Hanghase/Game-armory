@@ -263,7 +263,13 @@ test('der Stack-Pfad wird als Sandbox-Ausnahme eingetragen', async () => {
     // gut - so bleibt der Test unabhaengig von der echten sudoers-Regel.
     const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sudo-shim-'));
     const shim = path.join(shimDir, 'sudo');
-    fs.writeFileSync(shim, '#!/bin/bash\nprintf "%s\\n" "$*" >> "' + shimDir + '/aufrufe.log"\nexit 0\n', { mode: 0o755 });
+    // Der Shim muss auch das ZIEL ANLEGEN, nicht nur protokollieren: seit
+    // 2026-12-13 entsteht der Stack-Ordner ueber `mkdir-tree` des Helfers
+    // (armory darf in /opt kein mkdir). Ohne das mkdir liefe der Test in eine
+    // Meldung, die mit der Sandbox-Ausnahme nichts zu tun hat.
+    fs.writeFileSync(shim, '#!/bin/bash\nprintf "%s\\n" "$*" >> "' + shimDir + '/aufrufe.log"\n'
+      + 'if [[ "$*" == *mkdir-tree* ]]; then for a in "$@"; do letzte="$a"; done; mkdir -p "$letzte"; fi\n'
+      + 'exit 0\n', { mode: 0o755 });
     const altPath = process.env.PATH;
     process.env.PATH = shimDir + ':' + altPath;
     try {
@@ -290,7 +296,12 @@ test('ein Fehlschlag der Sandbox-Ausnahme bricht die Installation NICHT ab', asy
     // wegwerfen - und der zweite Lauf scheiterte dann an "existiert bereits".
     const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sudo-shim-fail-'));
     const shim = path.join(shimDir, 'sudo');
-    fs.writeFileSync(shim, '#!/bin/bash\necho "boese" >&2\nexit 1\n', { mode: 0o755 });
+    // mkdir-tree gelingt (sonst gaebe es keinen Stack, an dem die Sandbox-
+    // Ausnahme ueberhaupt scheitern koennte); NUR die sandbox-rw-Aktion
+    // scheitert. Genau das ist der Fall, den der Test meint.
+    fs.writeFileSync(shim, '#!/bin/bash\n'
+      + 'if [[ "$*" == *mkdir-tree* ]]; then for a in "$@"; do letzte="$a"; done; mkdir -p "$letzte"; exit 0; fi\n'
+      + 'echo "boese" >&2\nexit 1\n', { mode: 0o755 });
     const altPath = process.env.PATH;
     process.env.PATH = shimDir + ':' + altPath;
     let res;
