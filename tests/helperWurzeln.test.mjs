@@ -221,5 +221,35 @@ exit 0
     }
     assert.equal(r.status, 0, `sandbox-rw haette durchlaufen muessen: ${r.stderr.trim()}`);
     assert.doesNotMatch(r.stderr, /Unit nicht vorhanden/, 'Unit wurde ueber den Pfad gesucht statt am Namen');
+    // Das Drop-in MUSS in der Attrappe liegen, nicht in /etc/systemd/system.
+    // Live 2026-12-13 hatte der Test drei echte Drop-ins geschrieben, deren
+    // Verzeichnisse er danach entfernte - systemd haette beim naechsten
+    // Neustart 226/NAMESPACE geworfen und das Panel waere weg gewesen.
+    // Basis wie im Helfer: fuehrender "/" weg, dann "/" -> "-":
+    // /opt/helfer-test-sandbox-123 -> opt-helfer-test-sandbox-123-rw.conf
+    const basis = ziel.replace(/^\//, '').replace(/\//g, '-');
+    const dropin = path.join(dir, 'game-armory.service.d', basis + '-rw.conf');
+    assert.ok(fs.existsSync(dropin), `Drop-in fehlt in der Attrappe: ${dropin}`);
   });
+});
+
+test('sandbox-rw schreibt NIE in die echte Unit, auch wenn ARMORY_SYSTEMD_DIR gesetzt ist', () => {
+  const echt = '/etc/systemd/system/game-armory.service.d';
+  const vorher = fs.existsSync(echt) ? fs.readdirSync(echt).sort().join(',') : '(fehlt)';
+  mitAttrappe((dir) => {
+    const attrappe = path.join(dir, 'systemctl-attrappe');
+    fs.writeFileSync(attrappe, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+    const ziel = '/opt/helfer-test-sandbox-' + process.pid;
+    fs.mkdirSync(ziel, { recursive: true });
+    try {
+      spawnSync('bash', [HELFER, 'sandbox-rw', 'game-armory.service', ziel], {
+        encoding: 'utf8',
+        env: { ...process.env, ARMORY_SYSTEMD_DIR: dir, ARMORY_SYSTEMCTL: attrappe },
+      });
+    } finally {
+      try { fs.rmSync(ziel, { recursive: true, force: true }); } catch { /* egal */ }
+    }
+  });
+  const nachher = fs.existsSync(echt) ? fs.readdirSync(echt).sort().join(',') : '(fehlt)';
+  assert.equal(nachher, vorher, `Test hat die ECHTE Unit angefasst: ${nachher}`);
 });

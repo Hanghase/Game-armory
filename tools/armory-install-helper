@@ -775,7 +775,14 @@ case "$step" in
         echo "Wegwerf-Verzeichnis wird nicht eingetragen: $dir" >&2; exit 3 ;;
     esac
 
-    dropin_dir="/etc/systemd/system/${service}.d"
+    # SYSTEMD_DIR, nicht hart /etc/systemd/system: sonst schreibt JEDER Aufruf
+    # - auch ein Test mit ARMORY_SYSTEMD_DIR - in die echte Unit. Live
+    # 2026-12-13: genau das passierte. Drei Testpfade landeten als
+    # ReadWritePaths in der echten game-armory.service. Die Verzeichnisse wurden
+    # vom Test aufgeraeumt, systemd haette beim naechsten Neustart 226/NAMESPACE
+    # geworfen - das Panel waere weg gewesen. Die Schutzregel gegen
+    # Wegwerf-Muster half nicht, weil der Testpfad nicht als solcher endete.
+    dropin_dir="${SYSTEMD_DIR}/${service}.d"
     # Name aus dem Pfad, aber bereinigt: /opt/nextcloud -> nextcloud-rw.conf
     basis="$(printf '%s' "$dir" | sed -e 's|^/||' -e 's|/|-|g')"
     [[ "$basis" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "Pfad nicht als Dateiname nutzbar: $dir" >&2; exit 3; }
