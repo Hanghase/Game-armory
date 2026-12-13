@@ -616,8 +616,27 @@ case "$step" in
       esac
     fi
     if id "$id" >/dev/null 2>&1; then echo "user exists $id"; exit 0; fi
-    /usr/sbin/useradd --system --home-dir "$home" --shell /usr/sbin/nologin "$id"
-    echo "useradd ok $id (home $home)"
+    # /etc/passwd-Lock: kurz warten statt aufgeben.
+    #
+    # Live 2026-12-13: Felix' Vaultwarden-Installation brach ab mit
+    # "useradd: cannot lock /etc/passwd; try again later". Der Lock bestand nur
+    # Millisekunden - ein paralleler useradd (Suite/Helfer-Install) hielt ihn.
+    # Eine Installation soll daran nicht scheitern, sondern warten: "try again
+    # later" heisst genau das. Drei Versuche mit kurzer Pause; ein ANDERER
+    # Fehler (Name vergeben, ungueltig) wird NICHT wiederholt.
+    for versuch in 1 2 3; do
+      if ausgabe=$(/usr/sbin/useradd --system --home-dir "$home" --shell /usr/sbin/nologin "$id" 2>&1); then
+        echo "useradd ok $id (home $home)"
+        exit 0
+      fi
+      if [[ "$ausgabe" == *"cannot lock"* && $versuch -lt 3 ]]; then
+        [[ $versuch -gt 1 ]] && echo "useradd: /etc/passwd gesperrt, neuer Versuch ($versuch/3) …" >&2
+        sleep 1
+        continue
+      fi
+      echo "$ausgabe" >&2
+      exit 5
+    done
     ;;
 
   daemon-reload)

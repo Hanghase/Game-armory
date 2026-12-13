@@ -123,3 +123,64 @@ test('Pfade mit ".." werden abgelehnt, auch unter /opt', () => {
     }
   });
 });
+
+// --- useradd: ein kurzzeitiger /etc/passwd-Lock darf nicht scheitern ---------
+//
+// Live 2026-12-13: Felix' Vaultwarden-Installation brach ab mit
+// "useradd: cannot lock /etc/passwd; try again later". Der Lock hielt nur
+// Millisekunden (paralleler useradd) - "try again later" heisst: nochmal
+// versuchen, nicht aufgeben. Ein ANDERER Fehler darf NICHT wiederholt werden.
+
+test('useradd wiederholt bei /etc/passwd-Lock, statt abzubrechen', () => {
+  mitAttrappe((dir) => {
+    // useradd-Attrappe: sperrt beim ersten Aufruf, klappt beim zweiten.
+    const echtesUseradd = '/usr/sbin/useradd';
+    const attrappe = path.join(dir, 'useradd-attrappe');
+    fs.writeFileSync(attrappe, `#!/bin/bash
+if [[ ! -f "${dir}/gesperrt-einmal" ]]; then
+  touch "${dir}/gesperrt-einmal"
+  echo "useradd: cannot lock /etc/passwd; try again later." >&2
+  exit 1
+fi
+exit 0
+`, { mode: 0o755 });
+
+    // Den Helfer mit der Attrappe laufen lassen: PATH wird vor /usr/sbin
+    // gestellt und der absolute Pfad im Skript ueberschrieben.
+    const quelle = fs.readFileSync(HELFER, 'utf8');
+    const kopie = path.join(dir, 'helfer-kopie');
+    fs.writeFileSync(kopie, quelle.replace(/(\/usr\/sbin\/useradd)/g, attrappe), { mode: 0o755 });
+
+    const r = spawnSync('bash', [kopie, 'useradd', 'gibtsnicht-user-xyz', '/opt/gibtsnicht-xyz'], {
+      encoding: 'utf8',
+      env: { ...process.env, ARMORY_SYSTEMD_DIR: dir, ARMORY_SYSTEMCTL: path.join(dir, 'sc') },
+    });
+    assert.equal(r.status, 0, `haette nach dem Retry erfolgreich sein muessen: ${r.stderr.trim()}`);
+    assert.match(r.stdout, /useradd ok/, 'Erfolgsmeldung fehlt');
+    assert.ok(fs.existsSync(path.join(dir, 'gesperrt-einmal')), 'Attrappe wurde nicht zweimal gerufen');
+  });
+});
+
+test('useradd wiederholt einen ANDEREN Fehler NICHT', () => {
+  mitAttrappe((dir) => {
+    const attrappe = path.join(dir, 'useradd-attrappe');
+    const zaehler = path.join(dir, 'zaehler');
+    fs.writeFileSync(attrappe, `#!/bin/bash
+echo x >> "${zaehler}"
+echo "useradd: user 'gibtsnicht-user-xyz' already exists" >&2
+exit 9
+`, { mode: 0o755 });
+
+    const quelle = fs.readFileSync(HELFER, 'utf8');
+    const kopie = path.join(dir, 'helfer-kopie');
+    fs.writeFileSync(kopie, quelle.replace(/(\/usr\/sbin\/useradd)/g, attrappe), { mode: 0o755 });
+
+    const r = spawnSync('bash', [kopie, 'useradd', 'gibtsnicht-user-xyz', '/opt/gibtsnicht-xyz'], {
+      encoding: 'utf8',
+      env: { ...process.env, ARMORY_SYSTEMD_DIR: dir, ARMORY_SYSTEMCTL: path.join(dir, 'sc') },
+    });
+    assert.notEqual(r.status, 0, 'haette scheitern muessen');
+    const aufrufe = fs.readFileSync(zaehler, 'utf8').trim().split('\n').length;
+    assert.equal(aufrufe, 1, `useradd wurde ${aufrufe}x gerufen - nur Lock-Fehler duerfen wiederholt werden`);
+  });
+});
