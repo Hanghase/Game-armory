@@ -37,6 +37,18 @@ function mitAttrappe(fn) {
 // Gibt zurueck, ob der PFAD-CHECK durchgelassen hat - und zwar aus dem
 // richtigen Grund.
 //
+// WICHTIG (Fehler vom 2026-12-13, live): der erste Wurf dieses Tests rief
+// mkdir-tree mit /opt/gibt-es-nicht-xyz und pruefte nur die Ausgabe. Der
+// Helfer LEGT bei Erfolg an - der Test hinterliess also echte Verzeichnisse
+// in /opt, darunter eins mit dem Namen "vault", das Felix' Installation
+// blockierte ("Zielordner existiert bereits"). Ein Test, der beweisen soll,
+// dass etwas erlaubt ist, darf das Erlaubte nicht wirklich tun.
+//
+// Loesung: der Helfer bekommt einen Wegwerf-Benutzer, der garantiert nicht
+// existiert. Die Pruefung des PFADES laeuft VOR dem chown - kommt "invalid
+// user", war der Pfad erlaubt, und es wurde nichts angelegt. Kommt der
+// Pfad-Fehler, wurde abgelehnt. In keinem Fall entsteht ein Verzeichnis.
+//
 // Vorher stand hier `ok = !/nicht erlaubt/`, also "alles ausser DIESER Meldung
 // ist Erfolg". Damit war der Test blind fuer jede andere Ablehnung: der Helfer
 // brach in Wahrheit an seiner eigenen Test-Wurzel ab
@@ -47,11 +59,18 @@ function mitAttrappe(fn) {
 // Der Helfer endet bei gueltigem Pfad mit "chown: invalid user" (der Testuser
 // existiert nicht) - das ist der Beweis, dass der PFAD akzeptiert wurde.
 function wurzelAkzeptiert(pfad, dir) {
-  const r = spawnSync('bash', [HELFER, 'mkdir-tree', 'testuser', pfad], {
+  const r = spawnSync('bash', [HELFER, 'mkdir-tree', 'gibtsnicht-user-xyz', pfad], {
     encoding: 'utf8',
     env: { ...process.env, ARMORY_SYSTEMD_DIR: dir, ARMORY_SYSTEMCTL: path.join(dir, 'sc') },
   });
   const stderr = r.stderr || '';
+  // Sicherheitsnetz: sollte der Helfer den Ordner doch angelegt haben, sofort
+  // weg - aber nur, wenn er LEER ist und unser Testname drinsteckt.
+  for (const p of ['/opt/gibt-es-nicht-xyz', '/srv/gibt-es-nicht-xyz']) {
+    try {
+      if (fs.existsSync(p) && fs.readdirSync(p).length === 0) fs.rmdirSync(p);
+    } catch { /* dann bleibt es liegen und faellt beim naechsten Lauf auf */ }
+  }
   // Ein Abbruch aus einem ANDEREN Grund ist weder Ja noch Nein - sondern ein
   // kaputter Test. Das muss laut sein.
   const fremdGrund = /ARMORY_SYSTEMD_DIR muss/.test(stderr);
