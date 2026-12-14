@@ -1,5 +1,54 @@
 Format orientiert an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
 
+## [1.7.33] - 2026-12-14
+
+_Drei Korrekturen am Update-Weg. Kein neuer Umfang - deshalb die Patch-Stelle._
+
+### Update schreibt wieder in den Spielordner
+
+Felix nach dem TS6-Backup: *"kurzer einschub ein neuer Bug"* - und dann, den
+Update-Knopf drueckend, *"du musst das panel neustarten, ich bekomme den selben
+fehler wieder"*.
+
+Der Helfer erbt den Mount-Namespace des Panels. Dort ist `/opt` read-only
+(`ProtectSystem=strict`), und ein `ReadWritePaths`-Drop-in wirkt nur fuer Pfade,
+die beim Start des Dienstes schon existieren - ein frisch angelegter Spielordner
+ist das nie. Die Folge waren drei verschiedene Fehlermeldungen an drei
+Schritten:
+
+```
+mkdir: cannot create directory '/opt/teamspeak6/backups': Read-only file system
+chown: changing ownership of '/opt/teamspeak6/backups': Read-only file system
+cp: cannot create regular file '/opt/teamspeak6/./CHANGELOG': Read-only file system
+```
+
+Jeden Schritt einzeln zu flicken war der eigentliche Fehler. Jetzt geht **jeder**
+Schreibpfad in einen Spiel-Root durch `ausserhalb_sandbox()` (ein
+`systemd-run`-Scope ohne `ProtectSystem`): `mkdir-tree`, `write-file`,
+`write-config`, `replace-tree`, `replace-pack` - und `backup-tar` wie zuvor.
+
+**Zweite Falle, live erlebt:** Der Scope sieht das Panel-eigene `/tmp` nicht
+(`PrivateTmp=yes`), ein Pfad-Uebergabe zeigt deshalb ins Leere
+(`cp: cannot stat '/tmp/...'`). Die Release-Dateien gehen jetzt als tar-Stream
+ueber stdin in den Scope und werden dort unter `/var/tmp` entpackt.
+
+**Dritte Falle:** `cleanup-path` kannte die Temp-Namen des Updaters nicht
+(`/tmp/armory-tarball-*`, `/tmp/armory-<zeit>-*`) - zwei Leichen live
+gefunden und entfernt.
+
+### Update meldet wieder den richtigen Zustand
+
+Felix: *"ok update läuft durch aber die neue Version wird nicht übernommen"*.
+
+Zwei Dinge steckten dahinter. Erstens: es gab nichts Neueres - GitHub hatte
+`v6.0.0-beta15` als neuesten Release, und der lief bereits; der Update-Weg hat
+dieselbe Version korrekt neu eingespielt (ctime der Dateien 06:39:55). Zweitens,
+und das war ein echter Fehler: nach einem erfolgreichen GitHub-Update wurde nur
+`installedVersion` geschrieben, nicht `versionState`. Der Badge blieb auf
+`outdated` vom Prueflauf am 12.12. stehen, waehrend die Datei laengst aktuell
+war. Der Docker-Weg setzt `current` seit jeher - der GitHub-Weg hatte es
+vergessen. Jetzt tut er es auch.
+
 ## [1.7.32] - 2026-12-09
 
 _Zuerst als 1.8.0 ausgeliefert und auf Felix' Hinweis zurueckgestuft: beides
