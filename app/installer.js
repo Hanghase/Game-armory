@@ -2078,7 +2078,23 @@ export async function installFromCompose(
     // Kein Ausbrechen aus dem Zielordner - die Compose-Datei kommt notfalls
     // aus einem fremden Release.
     if (ordner.includes('..') || isAbsolute(ordner)) continue;
-    await mkdir(join(workDir, ordner), { recursive: true });
+    const voll = join(workDir, ordner);
+    // Ueber den Helfer, NICHT per mkdir().
+    //
+    // Live 2026-12-14 (Felix' Vaultwarden, sechster Versuch):
+    //   ENOENT: no such file or directory, mkdir '/opt/vault/data'
+    // Dieselbe Ursache wie eine Zeile weiter oben beim Zielordner selbst
+    // (2026-12-13): die Armory laeuft als User armory und darf in /opt nichts
+    // anlegen. Das "ENOENT" ist irrefuehrend - es ist EACCES, verkleidet.
+    //
+    // mkdir-tree legt im Scope an und setzt den Besitzer auf den Service-User;
+    // ohne das gehoerte data/ root, sobald docker es anfasste.
+    const angelegt = await runCmd('sudo', ['-n', INSTALL_HELPER, 'mkdir-tree', serviceUser, voll]);
+    if (!angelegt.ok) {
+      throw new InstallerError(
+        `Datenordner ${voll} konnte nicht angelegt werden: ${angelegt.stderr || angelegt.error || 'unbekannt'}`,
+      );
+    }
   }
 
   logFn(`Stack angelegt: ${workDir} (${version}). Start erfolgt über den Docker-Helfer.`);

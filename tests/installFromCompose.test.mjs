@@ -457,3 +457,34 @@ test('die systemd-Wurzel laesst sich nicht auf /etc umbiegen', () => {
   assert.notEqual(r.status, 0, 'Umbiegen auf /etc wurde akzeptiert');
   assert.match(r.stderr, /muss unter \/tmp oder \/var\/tmp liegen/, `falscher Grund: ${r.stderr}`);
 });
+
+// ---------------------------------------------------------------------------
+// Datenordner entstehen ueber den Helfer, nicht per mkdir()
+//
+// Live 2026-12-14 (Felix' Vaultwarden, sechster Versuch):
+//   ENOENT: no such file or directory, mkdir '/opt/vault/data'
+//
+// Dieselbe Ursache wie beim Zielordner selbst am 2026-12-13: die Armory
+// laeuft als User armory und darf in /opt nichts anlegen. "ENOENT" ist hier
+// EACCES in Verkleidung - mkdir(recursive) meldet den fehlenden Elternpfad,
+// nicht das fehlende Recht.
+//
+// Der Ordner muss ausserdem dem Service-User gehoeren: legt docker ihn an,
+// gehoert er root und der Stack schreibt spaeter mit falschem Besitzer.
+// ---------------------------------------------------------------------------
+
+test('Datenordner aus der Compose werden ueber mkdir-tree angelegt', () => {
+  const quelle = fs.readFileSync(new URL('../app/installer.js', import.meta.url), 'utf8');
+  const start = quelle.indexOf('export async function installFromCompose');
+  assert.ok(start !== -1, 'installFromCompose nicht gefunden');
+  const rest = quelle.slice(start);
+  const ende = rest.indexOf('\nexport ', 10);
+  const rumpf = ende === -1 ? rest : rest.slice(0, ende);
+
+  // Der mkdir()-Aufruf in den Spielordner darf nicht mehr vorkommen.
+  assert.ok(!/await\s+mkdir\(\s*join\(workDir/.test(rumpf),
+    'installFromCompose ruft mkdir() in den Spielordner - als User armory scheitert das mit ENOENT');
+  // Stattdessen mkdir-tree, mit dem Service-User als Besitzer.
+  assert.match(rumpf, /INSTALL_HELPER,\s*'mkdir-tree',\s*serviceUser/,
+    'Datenordner wird nicht ueber mkdir-tree mit dem Service-User angelegt');
+});
