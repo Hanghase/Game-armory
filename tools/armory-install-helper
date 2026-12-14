@@ -704,27 +704,38 @@ if [ -e $qtrash ]; then rm -rf $qtrash; fi" \
       esac
     fi
     if id "$id" >/dev/null 2>&1; then echo "user exists $id"; exit 0; fi
-    # /etc/passwd-Lock: kurz warten statt aufgeben.
+    # useradd MUSS in den Scope - genau wie mkdir-tree und write-file.
     #
-    # Live 2026-12-13: Felix' Vaultwarden-Installation brach ab mit
-    # "useradd: cannot lock /etc/passwd; try again later". Der Lock bestand nur
-    # Millisekunden - ein paralleler useradd (Suite/Helfer-Install) hielt ihn.
-    # Eine Installation soll daran nicht scheitern, sondern warten: "try again
-    # later" heisst genau das. Drei Versuche mit kurzer Pause; ein ANDERER
-    # Fehler (Name vergeben, ungueltig) wird NICHT wiederholt.
-    for versuch in 1 2 3; do
-      if ausgabe=$(/usr/sbin/useradd --system --home-dir "$home" --shell /usr/sbin/nologin "$id" 2>&1); then
-        echo "useradd ok $id (home $home)"
-        exit 0
-      fi
-      if [[ "$ausgabe" == *"cannot lock"* && $versuch -lt 3 ]]; then
-        [[ $versuch -gt 1 ]] && echo "useradd: /etc/passwd gesperrt, neuer Versuch ($versuch/3) …" >&2
-        sleep 1
-        continue
-      fi
+    # Live 2026-12-14 (Felix' Vaultwarden, vierter Versuch): "useradd: cannot
+    # lock /etc/passwd; try again later", dreimal hintereinander. Die Meldung
+    # fuehrt in die Irre: es ist KEIN Wettlauf um eine Lock-Datei. Die Armory
+    # laeuft mit ProtectSystem=strict, damit ist /etc im Namespace des Dienstes
+    # READ-ONLY - nachgemessen:
+    #
+    #   sudo nsenter -t <panel-pid> -m -- touch /etc/.probe
+    #   -> touch: cannot touch '/etc/.probe': Read-only file system
+    #
+    # useradd kann /etc/passwd also gar nicht oeffnen und deutet jeden Fehler
+    # beim Sperren als "cannot lock". Von aussen (ohne Namespace) lief derselbe
+    # Aufruf achtmal hintereinander durch - deshalb war die erste Diagnose
+    # "Wettlauf" falsch, und die Wiederholung mit sleep 1 konnte nie helfen.
+    #
+    # Warum es am 2026-12-13 trotzdem einmal bis zum mkdir kam: der damalige
+    # Abbruch war ein ANDERER (mkdir, nicht useradd). Dieser Zweig wurde nie
+    # erfolgreich durchlaufen, solange die Sandbox an ist.
+    if ! ausgabe=$(ausserhalb_sandbox useradd \
+          "/usr/sbin/useradd --system --home-dir $(printf '%q' "$home") --shell /usr/sbin/nologin $(printf '%q' "$id")" 2>&1); then
       echo "$ausgabe" >&2
       exit 5
-    done
+    fi
+    # Der Scope meldet Erfolg auch dann, wenn useradd still scheiterte -
+    # deshalb nachsehen, statt der Ausgabe zu glauben.
+    if id "$id" >/dev/null 2>&1; then
+      echo "useradd ok $id (home $home)"
+      exit 0
+    fi
+    echo "useradd meldete keinen Fehler, aber $id existiert nicht: $ausgabe" >&2
+    exit 5
     ;;
 
   # Ordner anlegen UND Sandbox-Ausnahme holen - in EINEM Schritt.
