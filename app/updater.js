@@ -98,7 +98,18 @@ export async function createBackup(workingDir, { id, paths = [], log = () => {},
   // Nicht fatal: existiert es schon, ist der Aufruf ein No-Op. Schlaegt er
   // fehl, entscheidet der tar-Aufruf darunter, ob es geht (Backup ist optional).
   if (!(await pathExists(backupDir))) {
-    const mk = await runHelper('mkdir-tree', [id, backupDir], { log });
+    // mkdir-tree-rw, nicht mkdir-tree: die Armory laeuft mit
+    // ProtectSystem=strict. /opt/teamspeak6 steht NICHT in ReadWritePaths -
+    // das erste Backup pro Instanz scheiterte deshalb live mit
+    // "mkdir: cannot create directory '/opt/teamspeak6/backups':
+    // Read-only file system" (2026-12-14). Bisher fiel es nicht auf, weil bei
+    // bestehenden Instanzen der Ordner schon existierte; der Fehler kommt
+    // genau beim ERSTEN Backup.
+    //
+    // -rw legt den Ordner in einem Scope ausserhalb der Sandbox an und setzt
+    // die Ausnahme. Nicht fatal: schlaegt es fehl, entscheidet der tar-Aufruf
+    // darunter, ob das Backup trotzdem geht.
+    const mk = await runHelper('mkdir-tree-rw', [id, backupDir], { log });
     if (!mk.ok) log(`[backup] Warnung: ${backupDir} konnte nicht angelegt werden: ${mk.stderr || mk.error}`);
   }
 
