@@ -24,7 +24,8 @@ function withSwordLock(fn) {
   return run;
 }
 
-const SWORDS_DIR = '/opt/game-armory/swords';
+// Ueber ARMORY_SWORDS_DIR umlenkbar (Tests), sonst fester Betriebspfad.
+const SWORDS_DIR = process.env.ARMORY_SWORDS_DIR || '/opt/game-armory/swords';
 const REQUIRED_FIELDS = ['id', 'name', 'control'];
 
 const KNOWN_FIELDS = [

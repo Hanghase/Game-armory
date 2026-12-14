@@ -21,6 +21,9 @@ import { spawnSync } from 'node:child_process';
 // Wegwerf-DB VOR dem ersten Import (die Verbindung entsteht beim Import).
 const wegwerfDb = fs.mkdtempSync(path.join(os.tmpdir(), 'compose-install-'));
 process.env.ARMORY_DB_PATH = path.join(wegwerfDb, 'test.db');
+// Sword-Dateien in ein Wegwerf-Verzeichnis: sonst legt ein Testlauf eine
+// ECHTE Instanz unter swords/ an, und der Dienst ist nach den Tests ein anderer.
+process.env.ARMORY_SWORDS_DIR = path.join(wegwerfDb, 'swords');
 
 // Das Ziel MUSS unter /opt liegen: installFromCompose lehnt alles andere ab
 // (die Grenze ist Teil des Vertrags mit dem Helfer). Ein Test in /tmp wuerde
@@ -322,6 +325,10 @@ test('ein Fehlschlag der Sandbox-Ausnahme bricht die Installation NICHT ab', asy
     fs.writeFileSync(shim, '#!/bin/bash\n'
       + 'if [[ "$*" == *mkdir-tree* ]]; then for a in "$@"; do letzte="$a"; done; mkdir -p "$letzte"; exit 0; fi\n'
       + 'if [[ "$*" == *write-file* ]]; then mkdir -p "$(dirname "$5")"; cat > "$5"; exit 0; fi\n'
+      // create (Stack starten) gehoert NICHT zu dem, was hier scheitern soll -
+      // der Test meint die sandbox-rw-Ausnahme. Ohne diesen Zweig faengt der
+      // breite "boese"-Zweig den Start ab und der Test misst das Falsche.
+      + 'if [[ "$*" == *" create" ]]; then exit 0; fi\n'
       + 'echo "boese" >&2\nexit 1\n', { mode: 0o755 });
     const altPath = process.env.PATH;
     process.env.PATH = shimDir + ':' + altPath;
@@ -487,4 +494,52 @@ test('Datenordner aus der Compose werden ueber mkdir-tree angelegt', () => {
   // Stattdessen mkdir-tree, mit dem Service-User als Besitzer.
   assert.match(rumpf, /INSTALL_HELPER,\s*'mkdir-tree',\s*serviceUser/,
     'Datenordner wird nicht ueber mkdir-tree mit dem Service-User angelegt');
+});
+
+// ---------------------------------------------------------------------------
+// Nach der Installation muss der Stack LAUFEN und im Panel auftauchen
+//
+// Live 2026-12-14 (Felix' Vaultwarden): die Installation meldete "abgeschlossen",
+// der Ordner lag da - aber im Panel erschien nichts und kein Container lief.
+//
+// Zwei fehlende Stuecke, unabhaengig voneinander:
+//   a) keine Sword-Datei -> das Panel kennt den Stack nicht
+//   b) kein `compose up` -> die Dateien liegen da, der Dienst laeuft nicht
+// ---------------------------------------------------------------------------
+
+test('installFromCompose schreibt eine Sword-Datei', () => {
+  const quelle = fs.readFileSync(new URL('../app/installer.js', import.meta.url), 'utf8');
+  const start = quelle.indexOf('export async function installFromCompose');
+  const rest = quelle.slice(start);
+  const ende = rest.indexOf('\nexport ', 10);
+  const rumpf = ende === -1 ? rest : rest.slice(0, ende);
+
+  assert.match(rumpf, /swordPath\s*=\s*join\(SWORDS_DIR/,
+    'installFromCompose schreibt keine Sword-Datei - die Instanz erscheint dann nicht im Panel');
+  assert.match(rumpf, /await\s+writeFile\(swordPath/,
+    'Sword-Pfad berechnet, aber nicht geschrieben');
+});
+
+test('installFromCompose startet den Stack ueber den Docker-Helfer', () => {
+  const quelle = fs.readFileSync(new URL('../app/installer.js', import.meta.url), 'utf8');
+  const start = quelle.indexOf('export async function installFromCompose');
+  const rest = quelle.slice(start);
+  const ende = rest.indexOf('\nexport ', 10);
+  const rumpf = ende === -1 ? rest : rest.slice(0, ende);
+
+  assert.match(rumpf, /DOCKER_CTL,\s*v\.id,\s*'create'/,
+    'der Stack wird nach dem Anlegen nicht gestartet - "angelegt" ist nicht "laeuft"');
+});
+
+test('armory-docker-ctl kennt create und nur erlaubte Stacks', () => {
+  const helfer = fs.readFileSync(new URL('../tools/armory-docker-ctl', import.meta.url), 'utf8');
+  // create muss in der Aktionsliste stehen, sonst exit 2.
+  assert.match(helfer, /ALLOWED_ACTIONS="[^"]*\bcreate\b/,
+    'create fehlt in ALLOWED_ACTIONS');
+  // und der Zweig muss up -d aufrufen, nicht start (start greift nur auf
+  // bereits existierende Container).
+  assert.match(helfer, /compose up -d --no-color/,
+    'create-Zweig ruft kein "compose up -d"');
+  // vault muss in der Stack-Tabelle stehen, sonst exit 9.
+  assert.match(helfer, /^vault\|/m, 'Stack vault fehlt in der Tabelle');
 });

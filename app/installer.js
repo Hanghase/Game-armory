@@ -31,12 +31,18 @@ const execFileAsync = promisify(execFile);
 export const MINECRAFT_ROOT = '/opt/minecraft';
 export const ARMORY_ROOT = '/opt/game-armory';
 export const RACKS_DIR = join(ARMORY_ROOT, 'racks');      // Schablonen (*.rack.json)
-export const SWORDS_DIR = join(ARMORY_ROOT, 'swords');    // Instanzen (*.sword.json)
+// Ueber ARMORY_SWORDS_DIR umlenkbar, damit Tests nicht in die echte
+// Instanzliste schreiben. Ein Test, der eine echte Sword-Datei hinterlaesst,
+// macht aus einem gruenen Lauf einen veraenderten Dienst (2026-12-14: der
+// Vaultwarden-Test legte swords/vaultwarden.sword.json mit Temp-Pfad an).
+export const SWORDS_DIR = process.env.ARMORY_SWORDS_DIR || join(ARMORY_ROOT, 'swords');
 export const DATA_DIR = join(ARMORY_ROOT, 'data');
 export const SYSTEMD_DIR = '/etc/systemd/system';
 // Privilegierter Install-Helfer (siehe /etc/sudoers.d/armory). Die Armory laeuft
 // unprivilegiert; alle root-pflichtigen Install-Schritte gehen ueber dieses Skript.
 export const INSTALL_HELPER = '/usr/local/bin/armory-install-helper';
+// Docker-Helfer: armory hat keinen Socket-Zugriff (waere root-aequivalent).
+export const DOCKER_CTL = '/usr/local/bin/armory-docker-ctl';
 // Laufzeit-Steuerung (start/stop/restart/logs). Getrennt vom Install-Helfer,
 // weil dieser Units schreibt und keine Dienste startet (Audit-Fix B22).
 export const SERVICE_HELPER = '/usr/local/bin/armory-service-ctl';
@@ -2097,11 +2103,92 @@ export async function installFromCompose(
     }
   }
 
-  logFn(`Stack angelegt: ${workDir} (${version}). Start erfolgt über den Docker-Helfer.`);
+  // 6) Sword-Instanz schreiben. Ohne diese Datei kennt das Panel den Stack
+  //    nicht - live 2026-12-14 (Felix' Vaultwarden): die Installation meldete
+  //    "abgeschlossen", der Ordner lag da, aber im Panel erschien nichts.
+  //    Jeder andere Installer-Pfad schreibt sein Sword; hier fehlte es.
+  // Dienste = die Schluessel GENAU eine Ebene unter "services:".
+  //
+  // Erster Versuch zog jede 2-4-fach eingerueckte Zeile mit Doppelpunkt ein -
+  // live 2026-12-14 in der Sword-Datei gelandet: ["vaultwarden","environment",
+  // "ports"], bei Immich zusaetzlich "model-cache". Das sind YAML-Schluessel
+  // INNERHALB eines Dienstes, keine Dienste. Der Docker-Helfer haette sie
+  // abgelehnt (pruefe_dienst), und im Panel waeren sie als Dienste gelistet.
+  //
+  // Deshalb: erst den services:-Block finden, dann dessen Unterbloecke auf
+  // der Einrueckungsebene der ersten Dienst-Zeile sammeln. Das ist ein
+  // bewusst kleiner Parser - die Vorlagen sind einfach gehalten, und eine
+  // YAML-Bibliothek waere fuer eine Drei-Zeilen-Regel zu viel.
+  const dienste = [];
+  {
+    const zeilen = composeText.split('\n');
+    let imServices = false;
+    let ebene = null;
+    for (const zeile of zeilen) {
+      if (/^services:\s*$/.test(zeile)) { imServices = true; ebene = null; continue; }
+      if (!imServices) continue;
+      if (zeile.trim() === '' || zeile.trim().startsWith('#')) continue;
+      const einzug = zeile.length - zeile.trimStart().length;
+      if (einzug === 0) { imServices = false; continue; }   // naechster Top-Level-Schluessel
+      const treffer = /^([a-z0-9][a-z0-9_-]*):\s*(#.*)?$/.exec(zeile.trim());
+      if (!treffer) continue;
+      if (ebene === null) ebene = einzug;
+      if (einzug === ebene) dienste.push(treffer[1]);
+    }
+  }
+  const sword = {
+    $schema: './sword.schema.json',
+    id: v.id,
+    rack: rack.id,
+    name,
+    port: Number(port) || rack.ports?.web || null,
+    protocol: 'tcp',
+    control: {
+      type: 'docker',
+      compose: join(workDir, 'docker-compose.yml'),
+      services: dienste,
+      workingDir: workDir,
+    },
+    logs: {
+      type: 'docker',
+      service: rack.logs?.service ?? dienste[0] ?? null,
+      lines: 500,
+    },
+    update: {
+      source: 'docker',
+      image: `${rack.source?.image ?? ''}:${version}`,
+      enabled: false,
+    },
+    tier: rack.tier ?? 'free',
+    javaWarning: false,
+    installedVersion: version,
+    installedVersionSource: 'github-release',
+    installedVersionAt: new Date().toISOString(),
+  };
+  await mkdir(SWORDS_DIR, { recursive: true });
+  const swordPath = join(SWORDS_DIR, `${v.id}.sword.json`);
+  await writeFile(swordPath, JSON.stringify(sword, null, 2) + '\n');
+  logFn(`Sword-Instanz geschrieben: ${v.id}.sword.json`);
+
+  // 7) Stack hochfahren. "Angelegt" ist nicht "laeuft" - der Kunde erwartet
+  //    nach der Installation einen erreichbaren Dienst, nicht drei Dateien.
+  //    Ueber den Docker-Helfer, weil armory keinen Socket-Zugriff hat (und
+  //    haben soll: Docker-Zugriff ist root-aequivalent).
+  const start = await runCmd('sudo', ['-n', DOCKER_CTL, v.id, 'create']);
+  if (!start.ok) {
+    throw new InstallerError(
+      `Stack ${v.id} wurde angelegt, aber nicht gestartet: ${start.stderr || start.error || 'unbekannt'}`,
+    );
+  }
+  logFn(`Stack gestartet: ${v.id}`);
+
   return {
     workDir,
+    swordPath,
     installedVersion: version,
     installedVersionSource: 'github-release',
     composeFile: join(workDir, 'docker-compose.yml'),
+    services: dienste,
+    started: true,
   };
 }

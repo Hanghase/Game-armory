@@ -13,7 +13,8 @@
 import { writeFile, rename, mkdir, unlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
-export const SWORDS_DIR = '/opt/game-armory/swords';
+// Ueber ARMORY_SWORDS_DIR umlenkbar (Tests), sonst fester Betriebspfad.
+export const SWORDS_DIR = process.env.ARMORY_SWORDS_DIR || '/opt/game-armory/swords';
 
 // Wohin die Herkunft geschrieben wird. Damit weiss das Panel spaeter, ob eine
 // Version "angegeben" oder "erkannt" ist - ohne diese Datei muesste es raten.

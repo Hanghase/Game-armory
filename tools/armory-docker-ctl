@@ -41,7 +41,11 @@
 
 set -euo pipefail
 
-ALLOWED_ACTIONS="status ps logs start stop restart"
+# create: einmaliges Hochfahren eines frisch installierten Stacks.
+# Bewusst NICHT "up" - der Name sagt, wofuer es da ist, und ein Stack, der
+# schon laeuft, wird davon nicht angefasst (docker compose up -d ist idempotent,
+# aber die Freigabe soll den Zweck tragen, nicht das Kommando).
+ALLOWED_ACTIONS="status ps logs start stop restart create"
 
 # Obergrenze fuer Log-Zeilen - verhindert, dass das Panel den Speicher flutet.
 MAX_LINES=2000
@@ -59,6 +63,7 @@ MAX_LINES=2000
 STACKS="
 nextcloud|/opt/nextcloud/docker-compose.yml|nc-app nc-db nc-redis
 immich|/opt/immich/docker-compose.yml|
+vault|/opt/vault/docker-compose.yml|
 "
 # Eintrag immich (2026-12-05): Dienste absichtlich LEER. Dann liest der
 # Helfer die Liste aus der Compose-Datei (docker compose config --services) -
@@ -293,6 +298,28 @@ case "$action" in
     if ! out=$(compose "$action" --timeout 20 "$service" 2>&1); then
       rc=$?
       echo "docker compose $action $service fehlgeschlagen (rc=$rc): $out" >&2
+      exit 8
+    fi
+    printf '%s\n' "$out"
+    ;;
+
+  create)
+    # Einmaliges Hochfahren nach der Installation.
+    #
+    # Live 2026-12-14 (Felix' Vaultwarden): die Installation meldete "erfolgreich",
+    # aber es lief kein Container - niemand hatte `compose up` aufgerufen, und
+    # dieser Helfer kannte es gar nicht. Die Dateien lagen da, der Stack nicht.
+    #
+    # KEIN Dienst-Argument: `up` ohne Dienstnamen faehrt genau die Dienste
+    # hoch, die in der Compose-Datei stehen - die hat der Installer selbst
+    # geschrieben. Ein einzelner Dienst waere hier eine Teilmenge, und ein
+    # halb gestarteter Stack ist schlimmer als keiner.
+    #
+    # Bleibt bei `--no-color`, damit das Panel keine ANSI-Escapes zeigt, und
+    # ohne --force-recreate: ein bereits laufender Stack wird nicht neu gebaut.
+    if ! out=$(compose up -d --no-color 2>&1); then
+      rc=$?
+      echo "docker compose up fehlgeschlagen (rc=$rc): $out" >&2
       exit 8
     fi
     printf '%s\n' "$out"

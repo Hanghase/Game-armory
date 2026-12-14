@@ -24,6 +24,9 @@ import { readFile } from 'node:fs/promises';
 
 const wegwerfDb = fs.mkdtempSync(path.join(os.tmpdir(), 'vw-install-'));
 process.env.ARMORY_DB_PATH = path.join(wegwerfDb, 'test.db');
+// Sword-Dateien in ein Wegwerf-Verzeichnis: sonst legt ein Testlauf eine
+// ECHTE Instanz unter swords/ an, und der Dienst ist nach den Tests ein anderer.
+process.env.ARMORY_SWORDS_DIR = path.join(wegwerfDb, 'swords');
 
 // Ziel unter /opt: installFromCompose lehnt /tmp ab (Vertrag mit dem Helfer).
 const tmpRoot = fs.mkdtempSync('/opt/armory-test-vw-');
@@ -287,4 +290,40 @@ test('ein vorhandenes Zielverzeichnis bricht ab, bevor etwas geschrieben wird', 
     // Die vorhandene Datei muss unberuehrt sein.
     assert.equal(fs.readFileSync(path.join(ziel, 'wertvoll.txt'), 'utf8'), 'nicht anfassen');
   });
+});
+
+// ---------------------------------------------------------------------------
+// Die Dienstliste in der Sword-Datei darf nur ECHTE Dienste enthalten
+//
+// Live 2026-12-14: der erste Entwurf zog jede eingerueckte Zeile mit
+// Doppelpunkt ein und schrieb ["vaultwarden","environment","ports"] in die
+// Sword-Datei, bei Immich zusaetzlich "model-cache". Das sind YAML-Schluessel
+// INNERHALB eines Dienstes. Der Docker-Helfer haette sie abgelehnt
+// (pruefe_dienst), und im Panel waeren sie als Dienste erschienen.
+// ---------------------------------------------------------------------------
+
+test('Sword-Dienstliste enthaelt nur echte Dienste, keine YAML-Schluessel', async () => {
+  const { installFromCompose } = await import('../app/installer.js');
+  const ziel = path.join(tmpRoot, `dienste${Date.now()}`);
+  const shimVerzeichnis = path.join(tmpRoot, `shim${Date.now()}`);
+  fs.mkdirSync(shimVerzeichnis, { recursive: true });
+  fs.writeFileSync(path.join(shimVerzeichnis, 'sudo'), '#!/bin/bash\n'
+    + 'if [[ "$*" == *mkdir-tree* ]]; then for a in "$@"; do letzte="$a"; done; mkdir -p "$letzte"; exit 0; fi\n'
+    + 'if [[ "$*" == *write-file* ]]; then mkdir -p "$(dirname "$5")"; cat > "$5"; exit 0; fi\n'
+    + 'exit 0\n', { mode: 0o755 });
+  const altPath = process.env.PATH;
+  process.env.PATH = shimVerzeichnis + ':' + altPath;
+  const rack = {
+    kind: 'compose', id: 'vaultwarden', name: 'Vaultwarden', tier: 'premium',
+    defaultRoot: ziel, source: { type: 'compose', repo: 'dani-garcia/vaultwarden', image: 'vaultwarden/server', versionPattern: '^v?[0-9]+\\.[0-9]+\\.[0-9]+$', composeQuelle: 'vorlage' },
+    ports: { web: 8222 },
+  };
+  try {
+    await installFromCompose({ id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack });
+  } finally {
+    process.env.PATH = altPath;
+  }
+  const sword = JSON.parse(fs.readFileSync(path.join(process.env.ARMORY_SWORDS_DIR, 'vaultwarden.sword.json'), 'utf8'));
+  assert.deepEqual(sword.control.services, ['vaultwarden'],
+    `Dienstliste enthaelt keine echten Dienste: ${JSON.stringify(sword.control.services)}`);
 });
