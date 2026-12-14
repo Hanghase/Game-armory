@@ -68,6 +68,43 @@ usage() {
 }
 
 # IDs muessen mind. 2 Zeichen haben (verhindert Ein-Buchstaben-Namen wie "x").
+# Schreib-Kommando AUSSERHALB der Panel-Sandbox ausfuehren.
+#
+# Warum es diese Funktion gibt (2026-12-14, zweimal live erlebt):
+#   Der Helfer wird von game-armory gestartet und erbt dessen Mount-Namespace
+#   mit ProtectSystem=strict. /opt ist darin read-only. Ein ReadWritePaths-
+#   Drop-in wirkt nur fuer Pfade, die beim START des Panels existieren - bei
+#   einem frisch installierten Spielordner oder dem ersten backup-Ordner ist
+#   das nie der Fall.
+#   Folge live: "mkdir: ... Read-only file system", dann "chown: ...
+#   Read-only file system", dann "cp: cannot create regular file ...
+#   Read-only file system" - jedes Mal ein anderer Schritt.
+#
+# Zweimal einzeln zu flicken war der Fehler. Deshalb gibt es jetzt EINEN Weg
+# fuer alles, was in einen Spiel-Root schreibt: das Kommando laeuft in einem
+# systemd-run-Scope ohne ProtectSystem. Aufruf:
+#   ausserhalb_sandbox "<kurzname>" '<shell-kommando>'
+# Die Ausgabe geht nach stdout, der Exit-Code wird durchgereicht.
+ausserhalb_sandbox() {
+  local tag="$1"; shift
+  local skript="$1"
+  [[ "$tag" =~ ^[a-z0-9-]{1,24}$ ]] || { echo "Ungueltiger Scope-Name: $tag" >&2; return 2; }
+  local unit="armory-${tag}-$$-$(date +%s%N)"
+  local aus
+  # stdin wird durchgereicht: write-file/write-config schicken ihren Inhalt
+  # darueber, damit er nirgends durch eine Shell-Quoting-Ebene muss (ein
+  # Heredoc im Kommando haette bei Anfuehrungszeichen/Backslashes im Inhalt
+  # stillschweigend kaputte Dateien erzeugt).
+  if aus="$(/usr/bin/systemd-run --quiet --wait --pipe --collect \
+        -p ProtectSystem=no -p ReadWritePaths=/ \
+        -u "$unit" /bin/bash -c "$skript" 2>&1)"; then
+    [[ -n "$aus" ]] && printf '%s\n' "$aus"
+    return 0
+  fi
+  printf '%s\n' "$aus" >&2
+  return 1
+}
+
 valid_id() { [[ "${1:-}" =~ ^[a-z0-9][a-z0-9_-]{1,31}$ ]]; }
 valid_service() { [[ "${1:-}" =~ ^[a-zA-Z0-9@._-]+\.service$ ]]; }
 valid_user() { valid_id "${1:-}"; }
@@ -179,8 +216,10 @@ case "$step" in
     case "$path" in
       *) path_in_allowed_root "$path" || { echo "Pfad ausserhalb der erlaubten Roots ($ALLOWED_ROOTS): $path" >&2; exit 3; } ;;
     esac
-    mkdir -p "$path"
-    chown "$id:$id" "$path"
+    # Ueber den Scope: unter ProtectSystem=strict (Panel-Namespace) ist /opt
+    # read-only. Siehe ausserhalb_sandbox().
+    ausserhalb_sandbox mkdir-tree "mkdir -p $(printf '%q' "$path") && chown $(printf '%q' "$id:$id") $(printf '%q' "$path")" \
+      || { echo "mkdir-tree fehlgeschlagen: $path" >&2; exit 5; }
     echo "mkdir-tree ok $path -> $id"
     ;;
 
@@ -205,15 +244,18 @@ case "$step" in
     umask 077
     # noclobber als zweite Sicherung: falls doch ein Link durchkommt,
     # ueberschreibt die Shell die Zieldatei nicht, sondern bricht ab.
-    set -o noclobber
-    printf '%s' "$content" > "$path" 2>/dev/null || {
-      set +o noclobber
+    # Ueber den Scope (ausserhalb_sandbox): im Panel-Namespace ist /opt
+    # read-only (ProtectSystem=strict). Der INHALT geht ueber stdin, nicht als
+    # Teil des Kommandos - sonst wuerden Anfuehrungszeichen/Backslashes im
+    # Inhalt beim Quoting zerlegt.
+    ausserhalb_sandbox write-file "
+umask 077
+cat > $(printf '%q' "$path") || { echo 'Schreiben fehlgeschlagen (Symlink/Zieldatei geschuetzt)' >&2; exit 5; }
+chmod 600 $(printf '%q' "$path")
+chown $(printf '%q' "$id:$id") $(printf '%q' "$path")" <<<"$content" || {
       echo "Schreiben abgebrochen (Symlink/Zieldatei geschuetzt): $path" >&2
       exit 5
     }
-    set +o noclobber
-    chmod 600 "$path"
-    chown "$id:$id" "$path"
     echo "write-file ok $path -> $id"
     ;;
 
@@ -248,8 +290,9 @@ case "$step" in
     # -f folgt Symlinks, deshalb ist -L oben schon ausschlaggebend.
     [[ -f "$path" ]] || { echo "Keine regulaere Datei: $path" >&2; exit 4; }
     content="$(cat)"
-    printf '%s' "$content" > "$path"
-    chown "$id:$id" "$path"
+    # Ueber den Scope, Inhalt per stdin - Grund siehe write-file.
+    ausserhalb_sandbox write-config "cat > $(printf '%q' "$path") && chown $(printf '%q' "$id:$id") $(printf '%q' "$path")" <<<"$content" \
+      || { echo "write-config fehlgeschlagen: $path" >&2; exit 5; }
     echo "write-config ok $path -> $id"
     ;;
 
@@ -543,23 +586,35 @@ chown $(printf '%q' "$id:$id") $(printf '%q' "$file")"
     src="${3:-}"; case "$src" in /tmp/*) ;; *) echo "Quelle muss unter /tmp liegen: $src" >&2; exit 2 ;; esac
     [[ -d "$src" ]] || { echo "Quellordner nicht gefunden: $src" >&2; exit 4; }
     [[ -d "$workdir" ]] || { echo "Zielordner nicht gefunden: $workdir" >&2; exit 4; }
+    # WARUM HIER systemd-run: der Helfer erbt den Mount-Namespace des Panels
+    # (ProtectSystem=strict). /opt ist dort read-only, ein ReadWritePaths
+    # wirkt erst nach einem Panel-Neustart und nur fuer beim Start vorhandene
+    # Pfade. Live 2026-12-14 (TeamSpeak 6): das Backup lief, dann scheiterte
+    #   cp: cannot create regular file '/opt/teamspeak6/./tsserver':
+    #   Read-only file system
+    # fuer JEDE Datei des Release. Deshalb laeuft der Kopiervorgang in einem
+    # Scope ohne ProtectSystem - wie backup-tar seit demselben Tag.
+    #
     # Als INSTANZ-User kopieren, damit die Dateien ihm gehoeren (die Armory darf
     # im Game-Root nicht schreiben).
-    if sudo -u "$id" cp -a "$src"/. "$workdir"/; then
-      # Zielordner-Rechte normalisieren: das Temp traegt vom Extraktor absichtlich
-      # o+x (drwx-----x). 'cp -a' uebernimmt diese Rechte auf bereits existierende
-      # Zielordner - im Game-Root ist das falsch und wuerde den Ordner fuer den
-      # Server-User unnoetig einschraenken bzw. Dritten Durchquerung erlauben.
-      chmod 755 "$workdir" 2>/dev/null || true
-      chown "$id:$id" "$workdir" 2>/dev/null || true
-      # Ausfuehrbarkeit sicherstellen: tar bewahrt das exec-Bit normalerweise,
-      # aber ein umgepacktes Archiv koennte es verlieren -> Binary waere tot.
-      if [[ -f "$workdir/tsserver" ]]; then chmod 755 "$workdir/tsserver" 2>/dev/null || true; fi
-      echo "replace-tree ok $workdir"
-    else
-      echo "replace-tree fehlgeschlagen: $src -> $workdir" >&2
-      exit 5
-    fi
+    qid="$(printf '%q' "$id")"
+    qwork="$(printf '%q' "$workdir")"
+    qtsserver="$(printf '%q' "$workdir/tsserver")"
+
+    # Die Quelle liegt im Panel-eigenen /tmp (PrivateTmp=yes). Ein systemd-
+    # Scope sieht dieses /tmp NICHT - er bekommt den Host-/tmp. Deshalb wird
+    # der Inhalt per stdin (tar-Stream) in den Scope gereicht und dort unter
+    # /var/tmp entpackt. Ein Pfad-Argument waere hier immer falsch.
+    tar -C "$src" -czf - . | ausserhalb_sandbox replace-tree "set -e
+staging=\$(mktemp -d /var/tmp/armory-tree.XXXXXX)
+trap 'rm -rf \"\$staging\"' EXIT
+tar -C \"\$staging\" -xzf -
+sudo -u $qid cp -a \"\$staging\"/. $qwork/
+chmod 755 $qwork 2>/dev/null || true
+chown $qid:$qid $qwork 2>/dev/null || true
+if [ -f $qtsserver ]; then chmod 755 $qtsserver 2>/dev/null || true; fi" \
+      || { echo "replace-tree fehlgeschlagen: $src -> $workdir" >&2; exit 5; }
+    echo "replace-tree ok $workdir"
     ;;
 
   # Pack-Inhalt ersetzen (cp/rename) als INSTANZ-User - dieselbe Rechte-Logik
@@ -573,35 +628,26 @@ chown $(printf '%q' "$id:$id") $(printf '%q' "$file")"
     [[ -e "$src" ]] || { echo "Quelle nicht gefunden: $src" >&2; exit 4; }
     dst="$workdir/$name"
     trash="$dst.armory-old-$$"
-    if [[ -e "$dst" ]]; then mv "$dst" "$trash"; fi
-    if sudo -u "$id" cp -a "$src" "$dst"; then
-      # Startskripte aus Windows-ZIPs kommen ohne Ausfuehrungsrecht (644/664).
-      # systemd bricht dann mit 203/EXEC ab ("Permission denied"). Deshalb nach
-      # dem Ersetzen die Ausfuehrbarkeit nachziehen - aber nur fuer Dateien, die
-      # tatsaechlich ein Shebang haben oder die bekannten Startnamen tragen.
-      set_exec_bit() {
-        local f="$1"
-        [[ -f "$f" ]] || return 0
-        local base; base="$(basename "$f")"
-        if [[ "$base" =~ \.(sh|bash)$ ]] || [[ "$base" == "run.sh" ]]; then
-          chmod 755 "$f" 2>/dev/null || true
-        elif head -c 2 "$f" 2>/dev/null | grep -q '#!'; then
-          chmod 755 "$f" 2>/dev/null || true
-        fi
-      }
-      if [[ -d "$dst" ]]; then
-        while IFS= read -r -d '' f; do set_exec_bit "$f"; done < <(find "$dst" -type f -print0 2>/dev/null)
-      else
-        set_exec_bit "$dst"
-      fi
-      [[ -e "$trash" ]] && rm -rf "$trash"
-      echo "replace ok $dst"
-    else
-      [[ -e "$dst" ]] && rm -rf "$dst"
-      [[ -e "$trash" ]] && mv "$trash" "$dst"
-      echo "Ersetzen fehlgeschlagen fuer $name" >&2
-      exit 5
-    fi
+    qid="$(printf '%q' "$id")"
+    qdst="$(printf '%q' "$dst")"
+    qtrash="$(printf '%q' "$trash")"
+
+    # Quelle per stdin (tar-Stream), im Scope nach /var/tmp entpackt - Grund
+    # wie bei replace-tree (PrivateTmp=yes: der Scope sieht das Panel-/tmp nicht).
+    tar -C "$src" -czf - . | ausserhalb_sandbox replace-pack "set -e
+staging=\$(mktemp -d /var/tmp/armory-pack.XXXXXX)
+trap 'rm -rf \"\$staging\"' EXIT
+tar -C \"\$staging\" -xzf -
+if [ -e $qdst ]; then mv $qdst $qtrash; fi
+if ! sudo -u $qid cp -a \"\$staging\" $qdst; then
+  if [ -e $qdst ]; then rm -rf $qdst; fi
+  if [ -e $qtrash ]; then mv $qtrash $qdst; fi
+  echo \"Ersetzen fehlgeschlagen fuer $name\" >&2
+  exit 5
+fi
+if [ -e $qtrash ]; then rm -rf $qtrash; fi" \
+      || { echo "Ersetzen fehlgeschlagen fuer $name" >&2; exit 5; }
+    echo "replace ok $dst"
     ;;
 
   # Einzelnen Top-Level-Eintrag im Instanzordner ENTFERNEN (fuer Neoforge-Aufbau:

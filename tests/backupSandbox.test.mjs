@@ -104,3 +104,75 @@ esac
     fs.rmSync(work, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Release-Dateien ersetzen (replace-tree / replace-pack), 2026-12-14
+//
+// Dritte Meldung von Felix am selben Tag:
+//   cp: cannot create regular file '/opt/teamspeak6/./CHANGELOG':
+//   Read-only file system   ... fuer JEDE Datei des Release
+//   replace-tree fehlgeschlagen: /tmp/armory-tarball-1LamlN -> /opt/teamspeak6
+//
+// Ursache: replace-tree kopierte direkt im Helfer - also im Panel-Namespace
+// mit ProtectSystem=strict. Dieselbe Ursache wie beim Backup, nur ein Schritt
+// spaeter. Nach dem Auslagern in den Scope kam sofort die NAECHSTE Falle:
+//   cp: cannot stat '/tmp/rp-quelle': No such file or directory
+// Der Scope sieht das Panel-eigene /tmp NICHT (PrivateTmp=yes), er bekommt
+// den Host-/tmp. Ein Pfad-Argument zeigt damit ins Leere.
+//
+// Deshalb geht der INHALT per stdin (tar-Stream) in den Scope. Diese Tests
+// halten beide Punkte fest, damit keiner beim naechsten Umbau zurueckfaellt.
+
+function zweig(name) {
+  const q = helferQuelle();
+  const start = q.indexOf(`  ${name})`);
+  assert.ok(start !== -1, `${name}-Zweig nicht gefunden`);
+  // Ende ist der naechste case-Zweig (Zweizeilen-Einrueckung "  name)") oder
+  // ein Kommentar-Block davor. Beides gehoert nicht mehr zum Zweig.
+  const kandidaten = [q.indexOf('\n  ;;', start), q.indexOf('\n  # ', start + 5)]
+    .filter((i) => i > start);
+  const ende2 = kandidaten.length ? Math.min(...kandidaten) : q.length;
+  assert.ok(ende2 > start, `Ende des ${name}-Zweigs nicht gefunden`);
+  return q.slice(start, ende2);
+}
+
+for (const name of ['replace-tree', 'replace-pack']) {
+  test(`${name} kopiert ueber den Scope, nicht im Panel-Namespace`, () => {
+    const z = zweig(name);
+    // Die echte Aufrufzeile (kein Kommentar) muss ausserhalb_sandbox nutzen.
+    // Ohne das laeuft cp direkt im read-only /opt - exakt Felix' Meldung.
+    const aufruf = z.split('\n').find((zeile) => /ausserhalb_sandbox/.test(zeile) && !/^\s*#/.test(zeile));
+    assert.ok(aufruf, `${name} ruft ausserhalb_sandbox nicht auf`);
+    // Und es darf kein direkter cp/sudo -u ausserhalb des Skripts stehen.
+    const vorSkript = z.slice(0, z.indexOf('ausserhalb_sandbox'));
+    assert.doesNotMatch(vorSkript, /^\s*sudo -u /m, `${name}: sudo -u steht noch in der Sandbox`);
+  });
+
+  test(`${name} reicht die Quelle als Stream statt als Pfad`, () => {
+    const z = zweig(name);
+    // tar ... -czf - | ausserhalb_sandbox  -> Inhalt ueber stdin.
+    // Ein Pfad-Argument scheitert an PrivateTmp=yes (Scope sieht Panel-/tmp nicht).
+    assert.match(z, /tar -C "\$src" -czf - \. \|/, `${name}: Quelle kommt nicht als Stream`);
+    assert.match(z, /mktemp -d \/var\/tmp\//, `${name}: kein Staging ausserhalb des Panel-/tmp`);
+    assert.match(z, /trap 'rm -rf/, `${name}: Staging wird nicht aufgeraeumt`);
+  });
+}
+
+test('ausserhalb_sandbox setzt ProtectSystem=no und gibt stdin durch', () => {
+  const q = helferQuelle();
+  const start = q.indexOf('ausserhalb_sandbox() {');
+  assert.ok(start !== -1, 'ausserhalb_sandbox nicht gefunden');
+  const ende3 = q.indexOf('\n}\n', start);
+  const rumpf = q.slice(start, ende3);
+  assert.match(rumpf, /-p ProtectSystem=no/, 'ProtectSystem=no fehlt - /opt bleibt read-only');
+  assert.match(rumpf, /--wait/, 'ohne --wait ist das Ergebnis nicht abgewartet');
+  assert.match(rumpf, /--pipe/, '--pipe noetig, sonst kommt stdin nicht an');
+  assert.match(rumpf, /ReadWritePaths=\//, 'ReadWritePaths=/ fehlt');
+});
+
+test('mkdir-tree schreibt ueber ausserhalb_sandbox', () => {
+  const z = zweig('mkdir-tree');
+  assert.match(z, /ausserhalb_sandbox mkdir-tree/, 'mkdir-tree laeuft noch in der Sandbox');
+  const vor = z.slice(0, z.indexOf('ausserhalb_sandbox'));
+  assert.doesNotMatch(vor, /^\s*mkdir -p /m, 'mkdir -p steht noch ausserhalb des Scopes');
+});
