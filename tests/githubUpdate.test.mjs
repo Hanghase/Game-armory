@@ -246,3 +246,54 @@ test('der github-Tab existiert im HTML', async () => {
   assert.match(html, /data-tab="github"/, 'kein github-Tab im Update-Dialog');
   assert.match(html, /id="upTabGithub"/, 'kein Inhaltsbereich fuer den github-Tab');
 });
+
+// ---------------------------------------------------------------------------
+// 6. Der Download-Rueckgabewert ist ein OBJEKT - extractToTemp will einen String
+// ---------------------------------------------------------------------------
+//
+// Live 2026-12-14 (Felix, TeamSpeak 6): Das Backup lief sauber durch, dann
+//   The "path" argument must be of type string or an instance of Buffer or URL.
+//   Received an instance of Object
+//
+// downloadGithubAsset() gibt { path, url, tag, asset, size } zurueck. Der
+// Aufrufer legte das GANZE Objekt in dlPath und gab es an extractToTemp und
+// spaeter an rm() - beide erwarten einen Pfad-String. Die Meldung oben ist
+// exakt die von node, wenn ein Objekt statt eines Pfades ankommt (nachgestellt
+// mit dem echten Objekt: identischer Wortlaut).
+//
+// Seit 1.7.13 betroffen, aber nur bei Releases mit Update-Pfad - vorher fiel es
+// nicht auf, weil der Update-Weg selten lief.
+
+test('updateFromGithub uebergibt den PFAD, nicht das Download-Objekt', async () => {
+  const src = await quelle('app/updater.js');
+  const start = src.indexOf('export async function updateFromGithub');
+  assert.ok(start !== -1, 'updateFromGithub nicht gefunden');
+  const ende = src.indexOf('\nexport ', start + 10);
+  const rumpf = src.slice(start, ende === -1 ? undefined : ende);
+
+  // Der Aufruf darf auf zwei Zeilen stehen (Objekt + Zuweisung), deshalb wird
+  // das Ergebnis geprueft, nicht die Formatierung: irgendwo muss
+  // "dlPath = <etwas>.path" stehen, nie "dlPath = await downloadGithubAsset()".
+  const zuweisungen = rumpf.split('\n').filter((z) => /dlPath\s*=/.test(z));
+  assert.ok(zuweisungen.length > 0, 'keine Zuweisung an dlPath gefunden');
+  const direkte = zuweisungen.filter((z) => !/\.path\b/.test(z) && /downloadGithubAsset/.test(z));
+  assert.deepEqual(direkte, [], `dlPath bekommt das Objekt statt des Pfades: ${direkte.join(' | ').trim()}`);
+  assert.match(rumpf, /dlPath\s*=\s*\w+\.path\b/, 'dlPath muss aus .path zugewiesen werden');
+
+  // Und die Weitergabe muss den String benutzen - nicht das Objekt.
+  assert.match(rumpf, /extractToTemp\(dlPath[,\s)]/, 'extractToTemp bekommt nicht dlPath');
+  assert.doesNotMatch(
+    rumpf,
+    /extractToTemp\(\s*(dl|dlInfo|download)\b/,
+    'extractToTemp bekommt das Download-OBjekt statt des Pfades',
+  );
+});
+
+test('der finally-Block raeumt den Pfad weg, kein Objekt', async () => {
+  const src = await quelle('app/updater.js');
+  const start = src.indexOf('export async function updateFromGithub');
+  const ende = src.indexOf('\nexport ', start + 10);
+  const rumpf = src.slice(start, ende === -1 ? undefined : ende);
+  const rmZeile = rumpf.split('\n').find((z) => /rm\(dlPath/.test(z));
+  assert.ok(rmZeile, 'rm(dlPath) im finally nicht gefunden');
+});

@@ -898,7 +898,17 @@ export async function updateFromGithub(sword, { repo = null, assetPattern = null
 
     // 3) Asset laden
     setState(swordId, { phase: 'downloading', progress: 30, message: `Lade ${asset.name} (${newVersion})` });
-    dlPath = await downloadGithubAsset({ repo: repoPath(sourceUrl), assetPattern: pattern, log: onLog });
+    // downloadGithubAsset liefert ein OBJEKT ({ path, url, tag, asset, size }),
+    // nicht den Pfad. Bis 2026-12-14 wurde das Objekt direkt an extractToTemp
+    // und an rm() im finally gegeben - beide wollen einen String:
+    //   "The "path" argument must be of type string or an instance of Buffer
+    //    or URL. Received an instance of Object"
+    // Live erlebt beim TeamSpeak-6-Update: das Backup lief sauber, danach
+    // starb das Update an dieser Verwechslung. Betraf JEDEN Release-Update
+    // (github), seit 1.7.13 - also auch die, die bisher "gingen", weil dort
+    // kein tmpRoot/kein Backup im finally-Pfad lag.
+    const dl = await downloadGithubAsset({ repo: repoPath(sourceUrl), assetPattern: pattern, log: onLog });
+    dlPath = dl.path;
 
     // 4) Entpacken
     setState(swordId, { phase: 'extracting', progress: 50, message: 'Archiv wird entpackt' });
@@ -966,5 +976,6 @@ export async function updateFromGithub(sword, { repo = null, assetPattern = null
     // Temp gehoert dem Instanz-User - 'armory' kann es nicht loeschen.
     if (tmpRoot) await runHelper('cleanup-path', [tmpRoot], { log: onLog }).catch(() => {});
     if (dlPath) await rm(dlPath, { force: true }).catch(() => {});
+    // dlPath ist ab hier immer ein String (siehe Z. ~901).
   }
 }
