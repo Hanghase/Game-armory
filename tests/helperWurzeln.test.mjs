@@ -260,3 +260,63 @@ test('sandbox-rw schreibt NIE in die echte Unit, auch wenn ARMORY_SYSTEMD_DIR ge
   const nachher = fs.existsSync(echt) ? fs.readdirSync(echt).sort().join(',') : '(fehlt)';
   assert.equal(nachher, vorher, `Test hat die ECHTE Unit angefasst: ${nachher}`);
 });
+
+// --- sandbox-rw: das Drop-in entsteht im Scope, nicht im Namespace ----------
+//
+// Live 2026-12-14 (Felix' Vaultwarden, fuenfter Versuch):
+//   Zielordner /opt/vault konnte nicht angelegt werden:
+//   /usr/local/bin/armory-install-helper: line 906:
+//   /etc/systemd/system/game-armory.service.d/opt-vault-rw.conf:
+//   Read-only file system
+//
+// Derselbe Grund wie bei useradd: ProtectSystem=strict macht /etc im
+// Namespace des Panels read-only. `mkdir -p` auf ein vorhandenes Verzeichnis
+// gelingt dort noch, das Schreiben der Datei nicht.
+//
+// Eine Ebene hoeher als der useradd-Fall (dort /etc/passwd, hier /etc/systemd).
+// Der Fehler wandert weiter, solange "nach /etc schreiben" nicht im Scope
+// passiert - deshalb prueft dieser Test ALLE schreibenden Aufrufe im Zweig.
+
+test('sandbox-rw schreibt das Drop-in ueber ausserhalb_sandbox', () => {
+  const quelle = fs.readFileSync(HELFER, 'utf8');
+  const start = quelle.indexOf('  sandbox-rw)');
+  assert.ok(start > 0, 'sandbox-rw-Zweig nicht gefunden');
+  const rest = quelle.slice(start);
+  const naechster = rest.slice(1).search(/\n  [a-z-]+\)/);
+  const zweig = naechster === -1 ? rest : rest.slice(0, naechster + 1);
+
+  // Der rohe Schreibvorgang darf nicht mehr vorkommen.
+  const code = zweig.split('\n').filter((z) => !/^\s*#/.test(z)).join('\n');
+  assert.ok(!/>\s*"\$dropin"\s*$/m.test(code),
+    'sandbox-rw schreibt noch direkt nach $dropin - im Panel-Namespace ist /etc read-only');
+  // Und er muss durch den Scope.
+  assert.match(code, /ausserhalb_sandbox\s+sandbox-write/,
+    'sandbox-rw schreibt das Drop-in nicht im Scope');
+});
+
+test('sandbox-rw legt auch das Drop-in-Verzeichnis im Scope an', () => {
+  const quelle = fs.readFileSync(HELFER, 'utf8');
+  const start = quelle.indexOf('  sandbox-rw)');
+  const rest = quelle.slice(start);
+  const naechster = rest.slice(1).search(/\n  [a-z-]+\)/);
+  const zweig = naechster === -1 ? rest : rest.slice(0, naechster + 1);
+  const code = zweig.split('\n').filter((z) => !/^\s*#/.test(z)).join('\n');
+
+  assert.match(code, /ausserhalb_sandbox\s+sandbox-mkdir/,
+    'mkdir fuer das Drop-in-Verzeichnis laeuft nicht im Scope');
+});
+
+test('sandbox-rw entfernt das Drop-in im Scope', () => {
+  const quelle = fs.readFileSync(HELFER, 'utf8');
+  const start = quelle.indexOf('  sandbox-rw)');
+  const rest = quelle.slice(start);
+  const naechster = rest.slice(1).search(/\n  [a-z-]+\)/);
+  const zweig = naechster === -1 ? rest : rest.slice(0, naechster + 1);
+  const code = zweig.split('\n').filter((z) => !/^\s*#/.test(z)).join('\n');
+
+  // Wortgrenze: "sandbox-rmdir" (das Verzeichnis-Aufraeumen) enthaelt
+  // "sandbox-rm" als Teilstring und wuerde den Test sonst gruen faerben,
+  // auch wenn der Datei-rm laengst ohne Scope laeuft.
+  assert.match(code, /ausserhalb_sandbox\s+sandbox-rm\s/,
+    'rm fuer das Drop-in laeuft nicht im Scope');
+});
