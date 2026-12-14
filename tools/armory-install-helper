@@ -357,6 +357,8 @@ chown $(printf '%q' "$id:$id") $(printf '%q' "$path")" <<<"$content" || {
     for target in "$@"; do
       case "$target" in
         /tmp/armory-pack-*) ;;                        # entpacktes Pack
+        /tmp/armory-tarball-*) ;;                     # entpacktes Tarball-Release
+        /tmp/armory-[0-9]*-*) ;;                      # heruntergeladenes Release-Asset
         /opt/minecraft/*/.armory-update-*.zip) ;;     # CurseForge-Download
         /opt/7d2d/*/.armory-update-*.zip) ;;
         *) echo "Pfad nicht erlaubt: $target" >&2; exit 2 ;;

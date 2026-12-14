@@ -176,3 +176,14 @@ test('mkdir-tree schreibt ueber ausserhalb_sandbox', () => {
   const vor = z.slice(0, z.indexOf('ausserhalb_sandbox'));
   assert.doesNotMatch(vor, /^\s*mkdir -p /m, 'mkdir -p steht noch ausserhalb des Scopes');
 });
+
+test('cleanup-path kennt die Pfade, die der Updater selbst anlegt', () => {
+  // Live 2026-12-14 gesehen (End-to-End-Update):
+  //   [helper] cleanup-path: Pfad nicht erlaubt: /tmp/armory-tarball-HvBcs3
+  // Das entpackte Release blieb im Panel-/tmp liegen. Der Updater raeumt mit
+  // genau diesen Namen auf - der Helfer muss sie also kennen.
+  const z = zweig('cleanup-path');
+  for (const muster of ['/tmp/armory-tarball-*', '/tmp/armory-pack-*']) {
+    assert.ok(z.includes(muster), `cleanup-path kennt ${muster} nicht`);
+  }
+});
