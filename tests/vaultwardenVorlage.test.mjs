@@ -327,3 +327,54 @@ test('Sword-Dienstliste enthaelt nur echte Dienste, keine YAML-Schluessel', asyn
   assert.deepEqual(sword.control.services, ['vaultwarden'],
     `Dienstliste enthaelt keine echten Dienste: ${JSON.stringify(sword.control.services)}`);
 });
+
+// ---------------------------------------------------------------------------
+// Der Admin-Token muss beim Kunden ANKOMMEN, aber nicht im Log stehen
+//
+// Live 2026-12-14: der Installer erzeugte den Token, schrieb ihn in die .env
+// - und zeigte ihn nirgends. /admin war damit fuer den Kunden unerreichbar,
+// solange er nicht per SSH eine 600er-Datei las. Bei einem Passwort-Tresor
+// ist das die Haelfte der Installation.
+//
+// Gleichzeitig darf er NICHT in den Logzeilen auftauchen: das Log geht nach
+// journald und in die Panel-Konsole.
+// ---------------------------------------------------------------------------
+
+test('Vaultwarden-Install liefert den Admin-Token im Ergebnis und nicht im Log', async () => {
+  const { installFromCompose } = await import('../app/installer.js');
+  const ziel = path.join(tmpRoot, `token${Date.now()}`);
+  const shimVerzeichnis = path.join(tmpRoot, `shimtok${Date.now()}`);
+  fs.mkdirSync(shimVerzeichnis, { recursive: true });
+  fs.writeFileSync(path.join(shimVerzeichnis, 'sudo'), '#!/bin/bash\n'
+    + 'if [[ "$*" == *mkdir-tree* ]]; then for a in "$@"; do letzte="$a"; done; mkdir -p "$letzte"; exit 0; fi\n'
+    + 'if [[ "$*" == *write-file* ]]; then mkdir -p "$(dirname "$5")"; cat > "$5"; exit 0; fi\n'
+    + 'exit 0\n', { mode: 0o755 });
+  const altPath = process.env.PATH;
+  process.env.PATH = shimVerzeichnis + ':' + altPath;
+  const zeilen = [];
+  const rack = {
+    kind: 'compose', id: 'vaultwarden', name: 'Vaultwarden', tier: 'premium',
+    defaultRoot: ziel, source: { type: 'compose', repo: 'dani-garcia/vaultwarden', image: 'vaultwarden/server', versionPattern: '^v?[0-9]+\\.[0-9]+\\.[0-9]+$', composeQuelle: 'vorlage' },
+    ports: { web: 8222 }, zugang: { signups: 'aus' },
+  };
+  let res;
+  try {
+    res = await installFromCompose(
+      { id: 'vaultwarden', name: 'Vaultwarden', port: 8222, rack },
+      { log: (z) => zeilen.push(z) },
+    );
+  } finally {
+    process.env.PATH = altPath;
+  }
+
+  assert.ok(res.adminKey, 'kein adminKey im Ergebnis - der Kunde kommt nicht an /admin');
+  assert.equal(res.adminKeyArt, 'admin_token', 'falsche Art - das UI zeigt dann den TeamSpeak-Text');
+
+  // Der Token steht in der .env ...
+  const env = fs.readFileSync(path.join(res.workDir, '.env'), 'utf8');
+  assert.match(env, new RegExp(`^ADMIN_TOKEN=${res.adminKey}$`, 'm'), 'Token fehlt in der .env');
+
+  // ... aber in KEINER Logzeile.
+  const imLog = zeilen.filter((z) => String(z).includes(res.adminKey));
+  assert.equal(imLog.length, 0, `Token steht im Log: ${imLog[0]}`);
+});

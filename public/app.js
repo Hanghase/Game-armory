@@ -2252,7 +2252,8 @@ function arsenalLabel(id) {
       }
       document.getElementById('upPhase').textContent = phaseText;
       document.getElementById('upMessage').textContent = st.message ?? '';
-      showAdminKey(st.result && st.result.adminKey);
+      // art: der Installer meldet, um welche Sorte Einmalwert es geht.
+      showAdminKey(st.result && st.result.adminKey, st.result && st.result.adminKeyArt);
       const bar = document.getElementById('upBar');
       const num = Number(st.progress);
       if (Number.isFinite(num)) {
@@ -2280,12 +2281,30 @@ function arsenalLabel(id) {
 
     // Admin-Schluessel (TeamSpeak-Erstinstall): nur einmal sichtbar, daher
     // direkt nach dem Install mit Kopier-Knopf anzeigen.
-    function showAdminKey(key) {
+    // Die Beschriftung haengt am Dienst, nicht am Feld: derselbe Einmalwert
+    // ist bei TeamSpeak ein Privilege-Key fuer den Client, bei einem
+    // Compose-Stack (Vaultwarden) der Token fuer /admin. Vorher stand dort
+    // immer der TeamSpeak-Text - bei einem Passwort-Tresor haette der Kunde
+    // einen Schluessel in den TS-Client tippen sollen, den es dort nicht gibt.
+    const ADMIN_KEY_TEXTE = {
+      teamspeak: {
+        label: 'Admin-Schlüssel (nur EINMAL sichtbar)',
+        hint: 'Mit diesem Schlüssel im TeamSpeak-Client den Server als Admin übernehmen. Danach ist er ungültig.',
+      },
+      admin_token: {
+        label: 'Admin-Token (nur EINMAL sichtbar)',
+        hint: 'Damit unter /admin anmelden. Der Token steht in der .env; ändern lässt er sich dort. Er ist nicht wiederherstellbar - jetzt kopieren und sicher ablegen.',
+      },
+    };
+    function showAdminKey(key, art) {
       const box = document.getElementById('upAdminKey');
       if (!box) return;
       if (!key) { box.style.display = 'none'; return; }
       if (upAdminKeyShown === key) return;
       upAdminKeyShown = key;
+      const texte = ADMIN_KEY_TEXTE[art] ?? ADMIN_KEY_TEXTE.teamspeak;
+      document.getElementById('upAdminKeyLabel').textContent = texte.label;
+      document.getElementById('upAdminKeyHint').textContent = texte.hint;
       document.getElementById('upAdminKeyValue').textContent = key;
       box.style.display = 'block';
     }

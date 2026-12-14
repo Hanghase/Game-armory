@@ -1294,6 +1294,7 @@ export async function installFromTarball(
       unitPath,
       configFile: configPath,
       adminKey,
+      adminKeyArt: adminKey ? 'teamspeak' : null,
       warnings: isTeamspeak
         ? [
           adminKey
@@ -1992,9 +1993,11 @@ export async function installFromCompose(
   // Admin-Token: zufaellig, NIE aus einer Vorlage, nie im Log. Ohne ihn ist
   // die /admin-Oberflaeche von Vaultwarden gar nicht erreichbar - dann kommt
   // niemand an Benutzerverwaltung und Backup-Optionen.
+  let adminToken = null;
   if (/^ADMIN_TOKEN=/m.test(envText)) {
-    const adminToken = randomBytes(32).toString('base64').replace(/[^A-Za-z0-9]/g, '').slice(0, 40);
+    adminToken = randomBytes(32).toString('base64').replace(/[^A-Za-z0-9]/g, '').slice(0, 40);
     env = env.replace(/^ADMIN_TOKEN=.*$/m, `ADMIN_TOKEN=${adminToken}`);
+    // NICHT im Log: das Log landet in journald und in der Panel-Konsole.
     logFn('Admin-Token erzeugt (liegt in der .env, Rechte 600 — nicht im Log).');
   }
 
@@ -2190,5 +2193,12 @@ export async function installFromCompose(
     composeFile: join(workDir, 'docker-compose.yml'),
     services: dienste,
     started: true,
+    // Einmalwert an den Install-Dialog. Bis 2026-12-14 wurde der Token nur in
+    // die .env geschrieben - der Kunde kam an die /admin-Oberflaeche seines
+    // eigenen Passwort-Tresors also gar nicht heran, ohne per SSH eine
+    // 600er-Datei zu lesen. Das Feld adminKey zeigt app.js im Ergebnis an
+    // (bisher nur fuer den TeamSpeak-Privilege-Key genutzt).
+    adminKey: adminToken,
+    adminKeyArt: adminToken ? 'admin_token' : null,
   };
 }
