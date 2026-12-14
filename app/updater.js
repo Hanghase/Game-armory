@@ -24,7 +24,7 @@ import { detectRequiredNeoforgeVersion, extractCurseForgeVersion } from './insta
 import { serviceAction, serviceStatus } from './control.js';
 import { getMod, getFiles, getDownloadUrl, downloadFile } from './curseforge.js';
 import { getRack } from './racks.js';
-import { setInstalledVersion } from './swords.js';
+import { setInstalledVersion, setVersionCheck } from './swords.js';
 import { readSteamBuildId } from './versionCheck.js';
 import { STEAM_HELPER, downloadGithubAsset } from './installer.js';
 
@@ -937,6 +937,17 @@ export async function updateFromGithub(sword, { repo = null, assetPattern = null
       try {
         await setInstalledVersion(swordId, { version: newVersion, source: 'github-release', by: null });
         onLog(`[update] Version im Sword aktualisiert: ${newVersion} (github-release)`);
+        // Der Zustand ist damit belegt aktuell - nicht stehen lassen.
+        // Ohne diese Zeile bleibt versionState auf dem Wert des letzten
+        // Pruefllaufs ("outdated" vom 12.12.), waehrend die Datei laengst
+        // aktuell ist. Live 2026-12-14: Update lief durch, installedVersion
+        // 6.0.0-beta15, Badge trotzdem rot. Der Docker-Weg macht es seit
+        // jeher (server.js) - der GitHub-Weg hatte es vergessen.
+        try {
+          await setVersionCheck(swordId, { state: 'current', available: newVersion });
+        } catch (err) {
+          onLog(`[update] Warnung: Versions-Status nicht aktualisiert: ${err.message}`);
+        }
       } catch (err) {
         onLog(`[update] Warnung: Version konnte nicht fortgeschrieben werden: ${err.message}`);
       }

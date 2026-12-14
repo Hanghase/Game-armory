@@ -16,6 +16,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 
 const REPO = new URL('..', import.meta.url).pathname;
 const quelle = async (pfad) => readFile(`${REPO}${pfad}`, 'utf8');
@@ -296,4 +297,34 @@ test('der finally-Block raeumt den Pfad weg, kein Objekt', async () => {
   const rumpf = src.slice(start, ende === -1 ? undefined : ende);
   const rmZeile = rumpf.split('\n').find((z) => /rm\(dlPath/.test(z));
   assert.ok(rmZeile, 'rm(dlPath) im finally nicht gefunden');
+});
+
+// ---------------------------------------------------------------------------
+// Nach einem erfolgreichen GitHub-Update muss auch der Versions-STATUS
+// fortgeschrieben werden, nicht nur installedVersion.
+//
+// Live 2026-12-14: Felix' Update lief durch (ctime der Dateien 06:39:55,
+// installedVersion 6.0.0-beta15), aber der Badge blieb rot - versionState
+// stand noch auf "outdated" vom Prueflauf am 12.12. Der Docker-Weg setzt
+// 'current' seit jeher, der GitHub-Weg hatte es vergessen.
+// ---------------------------------------------------------------------------
+
+test('GitHub-Update setzt versionState auf current', async () => {
+  const quelle = await readFile(path.join(REPO, 'app', 'updater.js'), 'utf8');
+  const start = quelle.indexOf('export async function updateFromGithub');
+  assert.ok(start !== -1, 'updateFromGithub nicht gefunden');
+  const ende = quelle.indexOf('\nexport ', start + 10);
+  const rumpf = quelle.slice(start, ende === -1 ? undefined : ende);
+
+  assert.match(rumpf, /setVersionCheck\(/, 'updateFromGithub ruft setVersionCheck nicht auf');
+  // Der Aufruf muss im Erfolgszweig stehen (state: 'current'), nicht irgendwo.
+  const block = rumpf.match(/setVersionCheck\([^)]*\)/);
+  assert.ok(block, 'setVersionCheck-Aufruf nicht gefunden');
+  assert.match(block[0], /state:\s*'current'/, 'setVersionCheck ohne state current');
+});
+
+test('setVersionCheck ist importiert, nicht nur lokal aufgerufen', async () => {
+  const quelle = await readFile(path.join(REPO, 'app', 'updater.js'), 'utf8');
+  assert.match(quelle, /import\s*\{[^}]*setVersionCheck[^}]*\}\s*from\s*'\.\/swords\.js'/,
+    'setVersionCheck fehlt im Import aus swords.js');
 });
