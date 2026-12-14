@@ -481,12 +481,6 @@ case "$step" in
     for rel in "$@"; do
       case "$rel" in /*|*..*) echo "Ungueltiger (absoluter/ausbrechender) Pfad: $rel" >&2; exit 2 ;; esac
     done
-    backup_dir="$workdir/backups"
-    mkdir -p "$backup_dir"
-    chown "$id:$id" "$backup_dir"
-    stamp="$(date -u +%Y-%m-%dT%H-%M-%S-%3NZ)"
-    file="$backup_dir/$label-$stamp.tar.gz"
-    # tar als Instanz-User: -C workingDir, dann die relativen Pfade.
     # Nur vorhandene Pfade uebergeben, sonst warnt tar.
     present=()
     for rel in "$@"; do [[ -e "$workdir/$rel" ]] && present+=("$rel"); done
@@ -494,10 +488,46 @@ case "$step" in
       echo "Keiner der Pfade vorhanden - kein Backup erstellt" >&2
       exit 4
     fi
-    # Datei vorab anlegen + dem Instanz-User geben, damit tar als $id schreiben kann.
-    touch "$file"; chown "$id:$id" "$file"
-    sudo -u "$id" tar -czf "$file" -C "$workdir" "${present[@]}"
-    chown "$id:$id" "$file"
+
+    # WARUM HIER systemd-run: der Helfer wird vom Panel-Prozess gestartet und
+    # erbt dessen Mount-Namespace mit ProtectSystem=strict. /opt ist dort
+    # read-only. Ein ReadWritePaths-Eintrag hilft nur, wenn das Verzeichnis
+    # beim START des Panels schon existiert - systemd bindet es dann ein.
+    # Live 2026-12-14: Ordner entstand 06:23:21, Panel startete 06:22:14 ->
+    # "chown: changing ownership of '/opt/teamspeak6/backups': Read-only file
+    # system" und davor schon "mkdir: ... Read-only file system". Das erste
+    # Backup JEDER Instanz waere betroffen, weil der backups-Ordner beim
+    # ersten Lauf naturgemaess noch fehlt.
+    #
+    # Deshalb laeuft der GANZE Backup-Schritt in einem Scope ausserhalb der
+    # Sandbox: anlegen, chown, tar als Instanz-User, chown. So braucht es
+    # weder einen Panel-Neustart noch ein Drop-in pro Instanz.
+    stamp="$(date -u +%Y-%m-%dT%H-%M-%S-%3NZ)"
+    file="$workdir/backups/$label-$stamp.tar.gz"
+    ziele=""
+    for rel in "${present[@]}"; do ziele="$ziele $(printf '%q' "$rel")"; done
+
+    skript="set -e
+mkdir -p $(printf '%q' "$workdir/backups")
+chown $(printf '%q' "$id:$id") $(printf '%q' "$workdir/backups")
+: > $(printf '%q' "$file")
+chown $(printf '%q' "$id:$id") $(printf '%q' "$file")
+sudo -u $(printf '%q' "$id") tar -czf $(printf '%q' "$file") -C $(printf '%q' "$workdir")$ziele
+chown $(printf '%q' "$id:$id") $(printf '%q' "$file")"
+
+    # -p: eigener Namespace ohne ProtectSystem. Warten auf das Ende, sonst
+    # waere die Datei beim Erfolgsbericht noch nicht fertig.
+    if ! aus="$(/usr/bin/systemd-run --quiet --wait --pipe --collect -p ProtectSystem=no \
+          -p ReadWritePaths=/ -u "armory-backup-$$-$(date +%s)" /bin/bash -c "$skript" 2>&1)"; then
+      # Aufraeumen eines halbfertigen Archivs, damit nicht "keine Datei" als
+      # "Backup vorhanden" missverstanden wird.
+      rm -f "$file" 2>/dev/null || true
+      printf '%s\n' "$aus" >&2
+      echo "Backup konnte nicht geschrieben werden: $file" >&2
+      exit 6
+    fi
+    [[ -s "$file" ]] || { rm -f "$file" 2>/dev/null || true
+      echo "Backup-Datei ist leer: $file" >&2; exit 7; }
     echo "backup ok $file"
     ;;
 
