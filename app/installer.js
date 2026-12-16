@@ -2044,6 +2044,27 @@ export async function installFromCompose(
     );
   }
 
+  // 3c) Die Domain muss auch LIEFERN (2026-12-14).
+  //
+  // Die .env zu fuellen reicht nicht: Felix hat unter vault.felsis.de die
+  // Plesk-Standardseite gesehen, waehrend der Tresor auf 127.0.0.1:8222 lief.
+  // Der Dialog fragte nach der Domain, die Domain war eingerichtet, das
+  // Zertifikat aktiv - und niemand verband beides.
+  //
+  // Wir schreiben den Reverse-Proxy in die Datei, die Plesk einbindet. Ein
+  // Fehler hier ist NICHT toedlich: der Dienst laeuft lokal, nur eben nicht
+  // oeffentlich. Das wird gemeldet, nicht verschluckt.
+  let vhost = null;
+  if (zugang && zugang.domain) {
+    vhost = await richteVhostEin({
+      domain: zugang.domain,
+      port,
+      dienst: rack.id,
+      proxyArt: rack.zugang?.proxyArt ?? 'plesk-nginx',
+      logFn,
+    });
+  }
+
   // 4b) Sandbox-Ausnahme fuer dieses Verzeichnis (2026-12-13).
   //     Ohne sie kann der Update-Helfer den Stack spaeter nicht aktualisieren:
   //     die Armory laeuft mit ProtectSystem=strict und darf ausserhalb ihrer
@@ -2201,4 +2222,136 @@ export async function installFromCompose(
     adminKey: adminToken,
     adminKeyArt: adminToken ? 'admin_token' : null,
   };
+}
+// --- Erreichbarkeit herstellen (1.8.0) --------------------------------------
+//
+// Felix am 2026-12-14: "waren wir uns nicht einig, dass das die armory hin
+// bekommen sollte?" - Ja. Der Kunde soll die Domain im Install-Dialog
+// eintragen; danach muss sie auch liefern, nicht nur in der .env stehen.
+//
+// Wo der Block hingehoert, ist NICHT die generierte vhost-Datei: die sagt
+// selbst "DO NOT MODIFY ... WILL BE LOST". Plesk bindet je Domain eine eigene
+// Datei ein (customNginxConfigFile, im Template als letzte Zeile im
+// server-Block) - bei Plesk heisst sie vhost_nginx.conf. Sie ueberlebt das
+// naechste `plesk repair web`, weil Plesk sie liest und nicht erzeugt.
+//
+// Ohne Plesk (reines nginx): sites-enabled/<domain>.conf.
+export function vhostZielFuer(domain, art) {
+  if (art === 'plesk-nginx') return `/var/www/vhosts/system/${domain}/conf/vhost_nginx.conf`;
+  if (art === 'nginx') return `/etc/nginx/sites-enabled/${domain}.conf`;
+  return null;
+}
+
+// Der Block selbst. Bewusst mit den Headern, die Vaultwarden braucht: ohne
+// X-Forwarded-Proto baut es Links mit http, ohne Host kommt das WebSocket-
+// Upgrade nicht durch und die Live-Synchronisation bleibt stumm.
+//
+// `upgradeMap` wird einmal pro nginx-Config gebraucht, nicht pro Domain -
+// deshalb steht die Variable im Block nur dann, wenn der Aufrufer sie
+// ausserhalb setzt. Innerhalb eines server-Blocks ist `map` verboten.
+export function vhostBlock({ port, dienst, websocket = true }) {
+  const zeilen = [
+    '# Von Game-Armory geschrieben (Erreichbarkeit bei der Erstinstallation).',
+    '# Diese Datei wird von Plesk EINGEBUNDEN, nicht erzeugt - sie uebersteht',
+    '# "plesk repair web". Aenderungen hier sind Absicht; die generierte',
+    '# Hauptdatei daneben bleibt unangetastet.',
+    'location / {',
+    `    proxy_pass http://127.0.0.1:${port};`,
+    '    proxy_set_header Host $host;',
+    '    proxy_set_header X-Real-IP $remote_addr;',
+    '    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+    '    proxy_set_header X-Forwarded-Proto $scheme;',
+    '}',
+  ];
+  if (websocket) {
+    zeilen.push(
+      '',
+      '# WebSocket fuer die Live-Synchronisation. Ohne diesen Block nimmt das',
+      '# Webfront Laenger-Aenderungen erst nach einem Neuladen an.',
+      'location /notifications/hub {',
+      `    proxy_pass http://127.0.0.1:${port};`,
+      '    proxy_http_version 1.1;',
+      '    proxy_set_header Upgrade $http_upgrade;',
+      '    proxy_set_header Connection "Upgrade";',
+      '    proxy_set_header Host $host;',
+      '    proxy_set_header X-Real-IP $remote_addr;',
+      '    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+      '    proxy_set_header X-Forwarded-Proto $scheme;',
+      '}',
+    );
+  }
+  return zeilen.join('\n') + '\n';
+}
+
+// --- Vhost einrichten (1.8.0) ----------------------------------------------
+//
+// Schreibt den Proxy-Block und laedt nginx neu. Die Reihenfolge ist bewusst:
+// erst schreiben, dann TESTEN, dann neu laden. Ein `nginx -s reload` mit
+// kaputter Config nimmt alle Seiten des Servers mit, nicht nur diese eine -
+// das ist ein Vorfall, den der Kunde nicht bestellt hat.
+//
+// Beim Testen wird die Config NICHT neu geladen: `nginx -t` liest sie, mehr
+// nicht. Erst wenn nginx sie akzeptiert, bekommt es das Signal.
+async function richteVhostEin({ domain, port, dienst, proxyArt, logFn }) {
+  const ziel = vhostZielFuer(domain, proxyArt);
+  if (!ziel) {
+    return {
+      ok: false,
+      grund: `Für "${proxyArt}" ist kein Ort bekannt, an dem eigene Direktiven das Neugenerieren überstehen. `
+        + 'Die Domain ist eingerichtet, der Dienst läuft lokal — die Verbindung dazwischen fehlt.',
+    };
+  }
+
+  const block = vhostBlock({ port, dienst, websocket: true });
+
+  // Das Verzeichnis muss existieren. write-file scheitert bei fehlendem
+  // Elternverzeichnis (ENOENT), und das liest sich wie ein Rechteproblem.
+  const ordner = ziel.slice(0, ziel.lastIndexOf('/'));
+  if (!(await pathExists(ordner))) {
+    return {
+      ok: false,
+      grund: `Für ${domain} fehlt das Verzeichnis ${ordner} — die Domain ist in der Serververwaltung `
+        + 'offenbar nicht (mehr) angelegt. Erst die Domain anlegen, dann erneut installieren.',
+    };
+  }
+
+  const geschrieben = await schreibeUeberHelfer(ziel, block);
+  if (!geschrieben.ok) {
+    return {
+      ok: false,
+      grund: `Vhost-Datei ${ziel} konnte nicht geschrieben werden: `
+        + `${geschrieben.stderr || geschrieben.error || 'unbekannt'}`,
+    };
+  }
+  logFn(`Erreichbarkeit: ${domain} zeigt jetzt auf 127.0.0.1:${port} (${ziel}).`);
+
+  // Testen. Bei Plesk ist das offizielle Werkzeug nginx-config -T; ein
+  // direktes "nginx -t" wuerde an der Plesk-Topologie vorbeipruefen.
+  const test = proxyArt === 'plesk-nginx'
+    ? await runCmd('sudo', ['-n', '/usr/local/psa/admin/bin/nginx-config', '-T'])
+    : await runCmd('sudo', ['-n', 'nginx', '-t']);
+  if (!test.ok) {
+    // Zuruecknehmen, damit nicht eine halbe Aenderung stehen bleibt.
+    const weg = await runCmd('sudo', ['-n', INSTALL_HELPER, 'cleanup-path', ziel]);
+    const ruecknahme = weg.ok ? 'Die Datei wurde wieder entfernt.' : `Zurücknehmen fehlgeschlagen (${weg.stderr || 'unbekannt'}).`;
+    return {
+      ok: false,
+      grund: `nginx hat die Konfiguration abgelehnt: ${test.stderr || test.out || 'unbekannt'}. ${ruecknahme}`,
+    };
+  }
+  logFn('Erreichbarkeit: nginx-Konfiguration geprüft und angenommen.');
+
+  const reload = proxyArt === 'plesk-nginx'
+    // --reload, nicht reload: nginx_control kennt nur die Optionsform.
+    ? await runCmd('sudo', ['-n', '/usr/local/psa/admin/bin/nginx_control', '--reload'])
+    : await runCmd('sudo', ['-n', 'systemctl', 'reload', 'nginx']);
+  if (!reload.ok) {
+    return {
+      ok: false,
+      grund: `Die Konfiguration ist geschrieben und gültig, aber nginx nahm sie nicht an: `
+        + `${reload.stderr || reload.out || 'unbekannt'}. Ein Neustart von nginx oder des Servers holt sie nach.`,
+    };
+  }
+
+  return { ok: true, datei: ziel, url: `https://${domain}` };
 }

@@ -320,3 +320,52 @@ test('sandbox-rw entfernt das Drop-in im Scope', () => {
   assert.match(code, /ausserhalb_sandbox\s+sandbox-rm\s/,
     'rm fuer das Drop-in laeuft nicht im Scope');
 });
+
+// ---------------------------------------------------------------------------
+// Erreichbarkeit bei der Erstinstallation (2026-12-14)
+//
+// Der Helfer schreibt die Datei, die Plesk je Domain EINBINDET. Live kam
+// "Pfad nicht erlaubt" - waehrend der Tresor auf 127.0.0.1:8222 lief und die
+// Domain weiter die Standardseite zeigte.
+//
+// Die Freigabe ist bewusst eng: genau diese EINE Datei im conf-Verzeichnis.
+// Und die Gegenrichtung zaehlt genauso - die generierte nginx.conf darf von
+// hier aus NIEMALS geschrieben werden.
+//
+// Geprueft ueber mkdir-tree, wie die bestehenden Faelle: die Pfadpruefung
+// laeuft VOR dem chown, "invalid user" beweist also, dass der Pfad durchging,
+// ohne dass etwas angelegt wird. write-file selbst wird hier nicht gerufen -
+// es wuerde wirklich schreiben.
+// ---------------------------------------------------------------------------
+
+test('der Helfer kennt die eingebundene Vhost-Datei (Plesk)', () => {
+  mitAttrappe((dir) => {
+    const r = wurzelAkzeptiert('/var/www/vhosts/system/gibt-es-nicht-xyz/conf/vhost_nginx.conf', dir);
+    // mkdir-tree legt Verzeichnisse an; fuer eine Datei ist der Pfad zwar
+    // erlaubt, aber mkdir scheitert. Entscheidend ist: NICHT "nicht erlaubt".
+    assert.ok(!r.abgelehnt, `Pfad wurde abgelehnt: ${r.stderr.trim()}`);
+  });
+});
+
+test('der Helfer sperrt die generierte nginx.conf daneben', () => {
+  mitAttrappe((dir) => {
+    const r = wurzelAkzeptiert('/var/www/vhosts/system/gibt-es-nicht-xyz/conf/nginx.conf', dir);
+    assert.ok(r.abgelehnt, 'die generierte Datei ist von hier aus schreibbar - das darf nicht sein');
+  });
+});
+
+test('der Helfer sperrt Nachbarn im conf-Verzeichnis', () => {
+  mitAttrappe((dir) => {
+    for (const p of [
+      '/var/www/vhosts/system/gibt-es-nicht-xyz/conf',
+      '/var/www/vhosts/system/gibt-es-nicht-xyz/conf/httpd.conf',
+      '/var/www/vhosts/system/gibt-es-nicht-xyz/vhost_nginx.conf',
+      '/var/www/vhosts/system/gibt-es-nicht-xyz/conf/tief/vhost_nginx.conf',
+      '/var/www/vhosts/system/conf/vhost_nginx.conf',
+      '/var/www/vhosts/system/gibt-es-nicht-xyz/conf/../conf/vhost_nginx.conf',
+    ]) {
+      const r = wurzelAkzeptiert(p, dir);
+      assert.ok(r.abgelehnt, `Pfad haette gesperrt sein muessen: ${p}`);
+    }
+  });
+});

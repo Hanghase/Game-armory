@@ -36,6 +36,18 @@ path_in_allowed_root() {
       esac
       return 0 ;;
   esac
+  # Erreichbarkeit bei der Erstinstallation (2026-12-14): die Datei, die Plesk
+  # je Domain EINBINDET (vhost_nginx.conf). Bewusst genau diese EINE Datei und
+  # genau im conf-Verzeichnis - nicht das ganze Verzeichnis und nicht das
+  # Web-Verzeichnis. Was hier landete, bestimmte sonst, was der Webserver
+  # ausliefert.
+  case "$p" in
+    /var/www/vhosts/system/?*/conf/vhost_nginx.conf)
+      case "$p" in
+        */../*|*/..) return 1 ;;
+      esac
+      return 0 ;;
+  esac
   return 1
 }
 # Wurzel fuer Drop-ins und das systemctl-Binary - UEBERSCHREIBBAR nur fuer Tests.
@@ -63,7 +75,7 @@ fi
 
 usage() {
   echo "Usage: armory-install-helper <step> [args...]" >&2
-  echo "Steps: write-file | read-file | write-config | mkdir-tree | mkdir-tree-rw | write-unit | mkdir-logdir | mkdir-statedir | touch-logfile | chown-tree | chown-file | useradd | daemon-reload | enable | backup-tar | replace-pack | extract-pack | extract-tarball | replace-tree | remove-tree | prune-backups | cleanup-path | sandbox-rw" >&2
+  echo "Steps: write-file | read-file | write-config | mkdir-tree | mkdir-tree-rw | write-unit | mkdir-logdir | mkdir-statedir | touch-logfile | chown-tree | chown-file | useradd | daemon-reload | enable | backup-tar | replace-pack | extract-pack | extract-tarball | replace-tree | remove-tree | prune-backups | cleanup-path | sandbox-rw | read-admin-token" >&2
   exit 2
 }
 
@@ -930,6 +942,33 @@ ReadWritePaths=${dir}"
     # Pflicht: ohne daemon-reload liest systemd das Drop-in nicht.
     "$SYSTEMCTL_BIN" daemon-reload
     echo "sandbox-rw geschrieben $dropin"
+    ;;
+
+  # read-admin-token: Einmal-/Admin-Token einer Instanz nachtraeglich lesen.
+  #
+  # WARUM HIER UND NICHT IM PANEL: /opt/vault/.env gehoert root und ist 600 -
+  # der Dienst-User armory kommt nicht heran. Das Panel ruft diese Aktion auf,
+  # statt selbst zu lesen.
+  #
+  # WARUM OHNE PFAD-ARGUMENT: Wuerde der Aufrufer den Pfad bestimmen, koennte er
+  # jede beliebige root-lesbare Datei ausgeben lassen (z.B. /etc/shadow) - der
+  # Helfer laeuft als root. Deshalb ist der Pfad hier FEST verdrahtet und nur
+  # ueber eine ID aus einer geschlossenen Liste waehlbar.
+  #
+  # Das Ergebnis wird NUR auf stdout gegeben. Kein Log, kein Fehlertext mit
+  # Wert. Der Aufrufer (Panel) muss dafuer sorgen, dass es nicht im Log landet.
+  read-admin-token)
+    id="${1:-}"; valid_id "$id" || { echo "Ungueltige ID" >&2; exit 2; }
+    case "$id" in
+      vaultwarden) envfile=/opt/vault/.env ;;
+      *) echo "Fuer diese Instanz ist kein Token hinterlegt: $id" >&2; exit 3 ;;
+    esac
+    [[ -r "$envfile" ]] || { echo "Env-Datei nicht lesbar" >&2; exit 4; }
+    # Nur die Zeile lesen, nichts anderes. Kommentarzeilen (#) ignorieren,
+    # damit die Doku-Zeile oben in der .env nicht als Wert durchgeht.
+    token="$(grep -m1 '^ADMIN_TOKEN=' "$envfile" | cut -d= -f2-)"
+    [[ -n "$token" ]] || { echo "Kein ADMIN_TOKEN gesetzt" >&2; exit 5; }
+    printf '%s\n' "$token"
     ;;
 
   enable)
