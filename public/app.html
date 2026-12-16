@@ -1486,6 +1486,25 @@ durchgelassen und der Vorfall geloggt (fail-open).</p>
 
   <div class="toast" id="toast"></div>
 
+  <!-- Admin-Token nachtraeglich anzeigen (2026-12-14). Der Wert existiert schon
+       in der .env der Instanz; das Panel holt ihn auf Klick ueber POST
+       /api/swords/:id/admin-key. Kein Einmal-Dialog: der Token bleibt gueltig,
+       bis jemand die .env aendert, also darf man mehrfach nachsehen. -->
+  <div class="modal" id="adminKeyModal">
+    <div class="box">
+      <button class="modal-x" id="adminKeyModalX" aria-label="Schließen" title="Schließen">&times;</button>
+      <h3 id="adminKeyTitle">Admin-Token</h3>
+      <p class="hint" id="adminKeyHint"></p>
+      <div style="display:flex;gap:8px;align-items:stretch;">
+        <input type="text" id="adminKeyValue" readonly style="flex:1;font-family:ui-monospace,monospace;" />
+        <button class="ghost" id="adminKeyCopy">Kopieren</button>
+      </div>
+      <div class="modal-foot">
+        <button class="primary" id="adminKeyClose">Schließen</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Generischer Bestaetigungs-Dialog (Promise-basiert). Genutzt u.a. fuer die
        Frage nach einem Neustart, wenn die Config eines laufenden Servers
        gespeichert wurde. Eigener Dialog, weil confirm() im Browser nicht

@@ -31,7 +31,7 @@ import { roleHasPerm } from './permissions.js';
 import { cleanupOldUploads } from './uploads.js';
 import { detectRights } from './systemRights.js';
 import { runSelfUpdateCheck, selfUpdateCheckMinutes } from './selfUpdateCheck.js';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { recordError } from './errorLog.js';
 
@@ -164,6 +164,59 @@ app.get('/api/swords/:id/status', requireAuth, async (req, res) => {
   }
 
   res.json({ sword: sword.id, ...status, pendingRestart: pendingRestart ?? null });
+});
+
+// Admin-/Setup-Token nachtraeglich anzeigen (2026-12-14).
+//
+// WARUM ES DIESE ROUTE GIBT: Der Installer gibt den Token EINMAL im
+// Installationsergebnis zurueck (installer.js: adminKey). Wer den Dialog
+// schliesst, kommt nie wieder heran - genau der Fall beim Vaultwarden-Rack,
+// das von Hand angelegt wurde.
+//
+// WARUM POST UND NICHT GET: Der Wert steht dann nicht in der URL, also nicht
+// im Access-Log, nicht in der Browser-Historie und nicht im Referer.
+//
+// WARUM UEBER DEN HELFER: /opt/vault/.env gehoert root und ist 600. Der
+// Panel-Prozess laeuft als armory und kaeme nicht heran. Der Helfer liest sie
+// mit FEST verdrahtetem Pfad (siehe read-admin-token in tools/armory-install-helper).
+//
+// WAS HIER NICHT PASSIERT: Der Wert wird nicht geloggt, nicht in die Audit-Spur
+// geschrieben und nicht in eine Antwortkopie gesteckt, die im Fehlerfall
+// mitgeschickt wird. Nur der Erfolgsfall gibt ihn heraus.
+app.post('/api/swords/:id/admin-key', requireAuth, async (req, res) => {
+  if (!roleHasPerm(req.user.role, 'sword.adminkey.read')) {
+    return res.status(403).json({ error: 'Keine Berechtigung fuer Admin-Token' });
+  }
+
+  const sword = getSword(req.params.id);
+  if (!sword) return res.status(404).json({ error: 'Sword nicht gefunden' });
+
+  const ergebnis = await new Promise((resolvePromise) => {
+    let stdout = '';
+    let stderr = '';
+    const child = spawn('sudo', ['-n', '/usr/local/bin/armory-install-helper',
+      'read-admin-token', String(sword.id)]);
+    child.stdout.on('data', (c) => { stdout += c.toString(); });
+    child.stderr.on('data', (c) => { stderr += c.toString(); });
+    child.on('error', (err) => resolvePromise({ ok: false, stderr: err.message }));
+    child.on('close', (code) => resolvePromise({ ok: code === 0, stdout, stderr, code }));
+    child.stdin.end();
+  });
+
+  if (!ergebnis.ok) {
+    // stderr nennt den Grund ohne Wert ("Kein ADMIN_TOKEN gesetzt",
+    // "Fuer diese Instanz ist kein Token hinterlegt"). Der Wert selbst taucht
+    // hier nie auf - der Helfer schreibt ihn nur auf stdout, und stdout wird
+    // im Fehlerfall verworfen.
+    return res.status(404).json({
+      error: ergebnis.stderr.trim() || 'Kein Admin-Token hinterlegt',
+    });
+  }
+
+  const token = String(ergebnis.stdout || '').trim();
+  if (!token) return res.status(404).json({ error: 'Kein Admin-Token hinterlegt' });
+
+  res.json({ sword: sword.id, token, art: 'admin_token' });
 });
 
 // Start/Stop/Restart: ueber die Rechte-Matrix (pro Aktion steuerbar).

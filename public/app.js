@@ -394,6 +394,12 @@ function arsenalLabel(id) {
                 ${!!editable && !sword.locked ? '<button data-update="1">⬆ Update</button>' : ''}
                 ${!sword.locked ? '<button data-config="1">⚙ Konfiguration</button>' : ''}
                 ${can('sword.config.write') && !sword.locked ? '<button data-version="1">🏷 Version eintragen</button>' : ''}
+                ${/* Admin-Token nachtraeglich anzeigen (2026-12-14). Nur mit eigenem
+                     Recht sichtbar - der Wert ist ein Zugangsdatum (Vaultwarden
+                     /admin, TeamSpeak ServerQuery). Der Knopf holt ihn ueber
+                     POST, damit er nicht in URL/Log/History landet. */
+                  can('sword.adminkey.read')
+                    ? '<button data-adminkey="1">🔑 Admin-Token anzeigen</button>' : ''}
                 ${/* EULA nachtragen: nur bei Racks mit eula === 'required' (z.B.
                      Minecraft). Der Sword-Datensatz wird vom Loader aus dem Rack
                      angereichert (swords.js), daher kein Spiel-Hardcode hier. */
@@ -456,6 +462,23 @@ function arsenalLabel(id) {
         const configBtn = card.querySelector('[data-config]');
         if (configBtn) {
           configBtn.addEventListener('click', () => openConfigModal(sword));
+        }
+        // Admin-Token nachtraeglich anzeigen (2026-12-14). POST, damit der Wert
+        // nicht in URL, Browser-Historie oder Access-Log landet. Der Knopf wird
+        // waehrend des Abrufs gesperrt; danach zurueck, damit man mehrfach
+        // nachsehen kann (der Token bleibt in der .env gueltig).
+        const adminKeyBtn = card.querySelector('[data-adminkey]');
+        if (adminKeyBtn) {
+          adminKeyBtn.addEventListener('click', async () => {
+            adminKeyBtn.disabled = true;
+            const { status, data } = await api(`/api/swords/${sword.id}/admin-key`, { method: 'POST' });
+            adminKeyBtn.disabled = false;
+            if (status !== 200) {
+              toast(data.error ?? 'Kein Admin-Token hinterlegt');
+              return;
+            }
+            openAdminKeyModal(sword, data.token, data.art);
+          });
         }
         // "Jetzt neustarten" aus dem Merker-Hinweis auf der Karte.
         const restartNowBtn = card.querySelector('[data-restart-now]');
@@ -2612,6 +2635,48 @@ function arsenalLabel(id) {
 
     // --- Version nachtragen (moderator) -------------------------------------
     let versionSwordRef = null;
+
+    // Admin-Token nachtraeglich anzeigen. Das Modal zeigt den Wert in einem
+    // readonly-Feld statt als Textknoten: so laesst er sich markieren und
+    // kopieren, ohne dass ein versehentlicher Klick daneben ihn schliesst.
+    // Der Wert wird nie in den Titel oder in ein Attribut geschrieben.
+    function openAdminKeyModal(sword, token, art) {
+      document.getElementById('adminKeyTitle').textContent =
+        '🔑 Admin-Token — ' + (sword.name ?? sword.id);
+      document.getElementById('adminKeyHint').textContent =
+        'Damit unter /admin anmelden. Der Token steht in der .env der Instanz; '
+        + 'ändern lässt er sich dort. Er ist nicht wiederherstellbar — jetzt '
+        + 'kopieren und sicher ablegen.';
+      const feld = document.getElementById('adminKeyValue');
+      feld.value = token;
+      document.getElementById('adminKeyCopy').textContent = 'Kopieren';
+      document.getElementById('adminKeyModal').classList.add('open');
+    }
+
+    document.getElementById('adminKeyClose').addEventListener('click', () => {
+      document.getElementById('adminKeyModal').classList.remove('open');
+      // Wert beim Schliessen aus dem Feld nehmen - sonst steht er im DOM,
+      // bis die Seite neu geladen wird.
+      document.getElementById('adminKeyValue').value = '';
+    });
+    document.getElementById('adminKeyModalX').addEventListener('click', () => {
+      document.getElementById('adminKeyModal').classList.remove('open');
+      document.getElementById('adminKeyValue').value = '';
+    });
+    document.getElementById('adminKeyCopy').addEventListener('click', async () => {
+      const feld = document.getElementById('adminKeyValue');
+      const btn = document.getElementById('adminKeyCopy');
+      if (!feld.value) return;
+      try {
+        await navigator.clipboard.writeText(feld.value);
+        btn.textContent = 'Kopiert \u2713';
+      } catch (err) {
+        // Ohne Clipboard-Recht (http, alter Browser): markieren statt kopieren.
+        feld.select();
+        btn.textContent = 'Markiert - Strg+C';
+      }
+      setTimeout(() => { btn.textContent = 'Kopieren'; }, 2500);
+    });
 
     function openVersionModal(sword) {
       if (!can('sword.config.write')) return;

@@ -44,6 +44,12 @@ export const PERMISSIONS = [
   { perm: 'sword.update',           label: 'Sword aktualisieren',       group: 'Sword-Lebenszyklus' },
   { perm: 'sword.eula',             label: 'EULA akzeptieren',          group: 'Sword-Lebenszyklus' },
   { perm: 'sword.restart_marker',   label: 'Neustart-Merker setzen',    group: 'Sword-Lebenszyklus' },
+  // Admin-/Setup-Token einer Instanz nachtraeglich anzeigen (2026-12-14).
+  // Das ist ein ZUGANGSDATUM: wer es sieht, kann sich am Dienst als Betreiber
+  // anmelden (Vaultwarden /admin, TeamSpeak ServerQuery). Deshalb NICHT in
+  // ADMIN_PERMS - Startbelegung nur superuser, wie audit.read. Betreiber
+  // koennen es in der Rechteverwaltung Bewusst weitergeben.
+  { perm: 'sword.adminkey.read',    label: 'Admin-Token anzeigen',       group: 'Sword-Lebenszyklus' },
   // Racks
   { perm: 'rack.read',              label: 'Racks lesen',               group: 'Racks' },
   { perm: 'rack.create',            label: 'Racks anlegen',             group: 'Racks' },
