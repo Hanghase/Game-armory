@@ -173,7 +173,18 @@ export async function checkGithub({ repo, installed }) {
     });
     // Neuestes Release mit lesbarem Tag nehmen, nicht stur das erste: ein
     // Release mit unlesbarem Tag wuerde sonst die ganze Pruefung blockieren.
-    const release = (Array.isArray(releases) ? releases : [])
+    //
+    // VORABVERSIONEN RAUS, aber nur wenn es eine stabile gibt (2026-12-16).
+    // Immich fuehrt v4.0.0-rc.3 als "neuestes" Release, waehrend v3.4.3 die
+    // stabile ist - ohne Filter meldete das Panel eine Vorabversion als
+    // "Update verfuegbar". Bei TS6 sind die Betas dagegen als
+    // prerelease:false markiert und die einzige Releaseform; ein harter
+    // Filter wuerde dort alles verwerfen. Deshalb: nur filtern, wenn ein
+    // stabiles Release da ist.
+    const liste = Array.isArray(releases) ? releases : [];
+    const stabil = liste.filter((r) => r && r.prerelease === false);
+    const auswahl = stabil.length > 0 ? stabil : liste;
+    const release = auswahl
       .find((r) => r && typeof r.tag_name === 'string' && isVersionLike(r.tag_name));
     const first = Array.isArray(releases) ? releases[0]?.tag_name ?? null : null;
 
@@ -288,28 +299,68 @@ export function parseImageRef(image) {
   if (!image) return null;
   const s = String(image).trim();
   const ohneDigest = s.split('@')[0];
-  const ohneRegistry = ohneDigest.replace(/^(docker\.io|index\.docker\.io|registry-1\.docker\.io)\//, '');
+  // REGISTRY VOR DEM NAMEN ABSCHNEIDEN war zu grob: es kannte nur docker.io
+  // und machte aus "ghcr.io/immich-app/immich-server" das Paar
+  // user="ghcr.io/immich-app", repo="immich-server". Bei Hub-Abfragen kam
+  // dann ein Name heraus, den es dort nicht gibt (2026-12-16).
+  const registryTreffer = ohneDigest.match(/^([a-z0-9-]+(?:\.[a-z0-9-]+)+)\//i);
+  const registry = registryTreffer ? registryTreffer[1].toLowerCase() : 'docker.io';
+  const ohneRegistry = registryTreffer ? ohneDigest.slice(registryTreffer[0].length) : ohneDigest;
   const letzterSlash = ohneRegistry.lastIndexOf('/');
   const nameTeil = letzterSlash >= 0 ? ohneRegistry.slice(letzterSlash + 1) : ohneRegistry;
   const userTeil = letzterSlash >= 0 ? ohneRegistry.slice(0, letzterSlash) : 'library';
   const [repo, tag = 'latest'] = nameTeil.split(':');
   if (!repo) return null;
-  return { user: userTeil, repo, tag };
+  return { user: userTeil, repo, tag, registry };
 }
 
 // Zerlegt einen Tag in Versionsstamm und Suffix: "35.0.3-apache" ->
 // { base: "35.0.3", suffix: "-apache" }, "34-apache" -> { base: "34", suffix: "-apache" }.
 // Null, wenn der Tag nicht mit einer Zahl beginnt (dann ist es ein Alias wie
 // "stable" oder "apache").
+//
+// Ein fuehrendes "v" wird abgeschnitten: Immich (und viele GitHub-Projekte)
+// taggen ihre Images v3.4.2. Ohne das fiel die Pruefung auf "kein
+// Versionsstand" und das Rack konnte nie ein Update melden (2026-12-16).
 export function dockerTagFamily(tag) {
-  const m = String(tag ?? '').match(/^(\d+(?:\.\d+)*)(.*)$/);
+  const m = String(tag ?? '').match(/^v?(\d+(?:\.\d+)*)(.*)$/);
   if (!m) return null;
   return { base: m[1], suffix: m[2] };
 }
 
-export async function checkDocker({ image, installed }) {
+export async function checkDocker({ image, installed, repo }) {
   const ref = parseImageRef(image);
   if (!ref) return { state: 'unknown', reason: 'kein Image im Sword/Rack genannt', installed: installed ?? null };
+
+  // NICHT JEDES IMAGE LIEGT AUF DOCKER HUB (2026-12-16).
+  // Immich kommt von ghcr.io. Eine Hub-Abfrage auf einen Namen, den es dort
+  // nicht gibt, liefert "Docker Hub lieferte keine Tags" - ein Grund, der
+  // falsch ist und den Nutzer in die falsche Richtung schickt. Statt dessen
+  // die Quelle nehmen, die es wirklich gibt: GitHub-Releases. Die kennen
+  // auch Vorabversionen und filtern sie (prerelease: false) - bei Immich
+  // stand v4.0.0-rc.3 oben, waehrend v3.4.3 die stabile war.
+  if (ref.registry !== 'docker.io') {
+    if (ref.registry === 'ghcr.io') {
+      // Der Repo-Name im ghcr-Pfad ist der BILDNAME (immich-server), nicht der
+      // GitHub-Name (immich). Deshalb der explizite Weg ueber die Rack-Angabe,
+      // die der Aufrufer in `repo` mitgibt; fehlt sie, ist "unknown" mit
+      // Grund ehrlicher als ein Abruf auf einen erfundenen Namen.
+      if (!repo) {
+        return {
+          state: 'unknown',
+          reason: `Image kommt von ${ref.registry}, aber im Rack fehlt das GitHub-Repo fuer den Versionsvergleich`,
+          installed: installed ?? null,
+        };
+      }
+      return await checkGithub({ repo, installed });
+    }
+    return {
+      state: 'unknown',
+      reason: `Registry ${ref.registry} wird nicht geprüft (nur docker.io und ghcr.io)`,
+      installed: installed ?? null,
+    };
+  }
+
   const eigen = dockerTagFamily(ref.tag);
   if (!eigen) {
     return {
@@ -430,7 +481,11 @@ export async function checkSwordVersion(sword, { rack = null, installDir = null 
   if (type === 'docker') {
     // Image: Sword zuerst (konkreter Stand wie 35.0.2-apache), dann Rack.
     const image = src.image ?? rack?.source?.image ?? null;
-    return { ...(await checkDocker({ image, installed })), checkedAt: Date.now() };
+    // Repo mitgeben: Images ausserhalb von Docker Hub (ghcr.io, z.B. Immich)
+    // lassen sich nur ueber die GitHub-Releases pruefen, und der ghcr-Pfad
+    // nennt den BILDnamen, nicht den Repo-Namen (2026-12-16).
+    const repo = rack?.source?.repo ?? null;
+    return { ...(await checkDocker({ image, installed, repo })), checkedAt: Date.now() };
   }
 
   if (type === 'curseforge') {

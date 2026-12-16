@@ -26,7 +26,7 @@ import { readFile } from 'node:fs/promises';
 const REPO = new URL('..', import.meta.url).pathname;
 const quelle = async (pfad) => readFile(`${REPO}${pfad}`, 'utf8');
 
-const { checkDocker, parseImageRef, dockerTagFamily, checkSwordVersion } = await import(`${REPO}app/versionCheck.js`);
+const { checkDocker, parseImageRef, dockerTagFamily, checkSwordVersion, checkGithub } = await import(`${REPO}app/versionCheck.js`);
 
 const HUB_TAGS = {
   results: [
@@ -54,9 +54,12 @@ function mitDockerHub(antwort, fn) {
 // --- Bildname zerlegen ------------------------------------------------------
 
 test('parseImageRef liest offizielle Images und User-Images', () => {
-  assert.deepEqual(parseImageRef('nextcloud:35.0.2-apache'), { user: 'library', repo: 'nextcloud', tag: '35.0.2-apache' });
-  assert.deepEqual(parseImageRef('linuxserver/mariadb:11.8'), { user: 'linuxserver', repo: 'mariadb', tag: '11.8' });
-  assert.deepEqual(parseImageRef('docker.io/library/redis:8-alpine'), { user: 'library', repo: 'redis', tag: '8-alpine' });
+  // registry seit 2026-12-16 dabei: ohne die Trennung machte parseImageRef aus
+  // "ghcr.io/immich-app/immich-server" den User "ghcr.io/immich-app" und fragte
+  // damit Docker Hub nach einem Namen, den es dort nicht gibt.
+  assert.deepEqual(parseImageRef('nextcloud:35.0.2-apache'), { user: 'library', repo: 'nextcloud', tag: '35.0.2-apache', registry: 'docker.io' });
+  assert.deepEqual(parseImageRef('linuxserver/mariadb:11.8'), { user: 'linuxserver', repo: 'mariadb', tag: '11.8', registry: 'docker.io' });
+  assert.deepEqual(parseImageRef('docker.io/library/redis:8-alpine'), { user: 'library', repo: 'redis', tag: '8-alpine', registry: 'docker.io' });
   assert.equal(parseImageRef(''), null);
   assert.equal(parseImageRef(null), null);
 });
@@ -169,4 +172,96 @@ test('der Nextcloud-Sword nennt als Quelle docker mit einem Versions-Tag', async
   const sword = JSON.parse(await quelle('swords/nextcloud.sword.json'));
   assert.equal(sword.update?.source, 'docker');
   assert.match(sword.update?.image ?? '', /:\d+\.\d+\.\d+-apache$/);
+});
+
+// ---------------------------------------------------------------------------
+// Immich: ghcr.io und "v"-Praefix (2026-12-16)
+//
+// Immich liegt nicht auf Docker Hub, sondern auf ghcr.io, und seine Tags
+// heissen v3.4.2 - mit v. Beides zusammen liess die Pruefung auf "unknown"
+// fallen ("Image-Tag ist kein Versionsstand (v3.4.2)"), obwohl ein Update da
+// war (v3.4.3). Ein Rack, das nie "Update verfuegbar" melden kann, ist kein
+// Premium-Rack.
+// ---------------------------------------------------------------------------
+
+test('dockerTagFamily erkennt Tags mit v-Praefix', () => {
+  assert.deepEqual(dockerTagFamily('v3.4.2'), { base: '3.4.2', suffix: '' });
+  assert.deepEqual(dockerTagFamily('v3.4.2-alpine'), { base: '3.4.2', suffix: '-alpine' });
+});
+
+test('Immich-Image auf ghcr.io wird gegen GitHub-Releases geprueft, nicht gegen Docker Hub', async () => {
+  const r = await checkDocker({
+    image: 'ghcr.io/immich-app/immich-server:v3.4.2',
+    installed: '3.4.2',
+  });
+  // Darf nicht "kein Versionsstand" sein - das war der Fehler.
+  assert.ok(!/kein Versionsstand/.test(r.reason ?? ''),
+    'v-Praefix darf kein Ablehnungsgrund mehr sein');
+  // ghcr.io kennt Docker Hub nicht: entweder github-release oder ein
+  // ehrliches unknown mit anderem Grund - nie ein Hub-Abruf auf einen Namen,
+  // den es dort nicht gibt.
+  assert.ok(['current', 'outdated', 'unknown'].includes(r.state));
+  if (r.state === 'unknown') {
+    assert.match(r.reason, /ghcr|GitHub|immich/i,
+      `unknown ohne brauchbaren Grund: ${r.reason}`);
+  }
+});
+
+test('parseImageRef hebt ghcr.io von der Hub-Registry ab', () => {
+  const ref = parseImageRef('ghcr.io/immich-app/immich-server:v3.4.2');
+  assert.equal(ref.registry, 'ghcr.io');
+  assert.equal(ref.user, 'immich-app');
+  assert.equal(ref.repo, 'immich-server');
+  assert.equal(ref.tag, 'v3.4.2');
+  // Docker-Hub-Images tragen keine Registry bzw. "docker.io".
+  assert.equal(parseImageRef('nextcloud:35.0.2-apache').registry, 'docker.io');
+});
+
+// ---------------------------------------------------------------------------
+// Vorabversionen duerfen nicht als "Update verfuegbar" gelten (2026-12-16).
+//
+// Immich fuehrt v4.0.0-rc.3 als neuestes Release, waehrend v3.4.3 die stabile
+// ist. Ohne Filter meldete die Pruefung die Vorabversion - und der Knopf haette
+// ein Release Candidate eingespielt.
+//
+// TS6 ist der Gegentest: dort sind die Betas als prerelease:false markiert und
+// die einzige Releaseform. Ein harter Filter wuerde TS6 auf "unknown" werfen.
+// ---------------------------------------------------------------------------
+
+test('Vorabversion wird nicht als Update gemeldet, wenn eine stabile da ist', async () => {
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ([
+      { tag_name: 'v4.0.0-rc.3', prerelease: true },
+      { tag_name: 'v4.0.0-rc.2', prerelease: true },
+      { tag_name: 'v3.4.3', prerelease: false },
+    ]),
+  });
+  try {
+    const r = await checkGithub({ repo: 'immich-app/immich', installed: '3.4.2' });
+    assert.equal(r.available, 'v3.4.3', `Vorabversion gemeldet: ${r.available}`);
+    assert.equal(r.state, 'outdated');
+  } finally {
+    delete globalThis.fetch;
+  }
+});
+
+test('nur Vorabversionen vorhanden -> sie werden genommen, nicht verworfen', async () => {
+  // TS6-Fall: Betas sind als prerelease:false markiert. Wenn ein Projekt aber
+  // ausschliesslich prerelease:true hat, ist das trotzdem seine Version - ein
+  // leeres Ergebnis waere ehrlicher Unsinn.
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ([
+      { tag_name: 'v2.0.0-rc.1', prerelease: true },
+    ]),
+  });
+  try {
+    const r = await checkGithub({ repo: 'irgendwas/irgendwas', installed: '1.9.0' });
+    assert.equal(r.available, 'v2.0.0-rc.1');
+  } finally {
+    delete globalThis.fetch;
+  }
 });
