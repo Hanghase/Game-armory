@@ -2250,37 +2250,56 @@ export function vhostZielFuer(domain, art) {
 // deshalb steht die Variable im Block nur dann, wenn der Aufrufer sie
 // ausserhalb setzt. Innerhalb eines server-Blocks ist `map` verboten.
 export function vhostBlock({ port, dienst, websocket = true }) {
-  const zeilen = [
+  const kopf = [
     '# Von Game-Armory geschrieben (Erreichbarkeit bei der Erstinstallation).',
     '# Diese Datei wird von Plesk EINGEBUNDEN, nicht erzeugt - sie uebersteht',
     '# "plesk repair web". Aenderungen hier sind Absicht; die generierte',
     '# Hauptdatei daneben bleibt unangetastet.',
-    'location / {',
+  ];
+
+  // REIHENFOLGE IST TRAGEND: nginx nimmt den ERSTEN passenden Regex. Steht der
+  // allgemeine Block vor dem Hub, landet der WebSocket in ihm und handelt kein
+  // Upgrade aus - die Live-Synchronisation bleibt stumm, ohne Fehlermeldung.
+  const hub = websocket ? [
+    '# WebSocket fuer die Live-Synchronisation. MUSS VOR dem allgemeinen Regex',
+    '# stehen: nginx nimmt den ersten passenden Regex, und alles andere faellt',
+    '# sonst in den Block darunter, der kein Upgrade aushandelt.',
+    'location = /notifications/hub {',
     `    proxy_pass http://127.0.0.1:${port};`,
+    '    proxy_http_version 1.1;',
+    '    proxy_set_header Upgrade $http_upgrade;',
+    '    proxy_set_header Connection "Upgrade";',
     '    proxy_set_header Host $host;',
     '    proxy_set_header X-Real-IP $remote_addr;',
     '    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
     '    proxy_set_header X-Forwarded-Proto $scheme;',
+    '    proxy_read_timeout 300s;',
+    '}',
+    '',
+  ] : [];
+
+  const allgemein = [
+    '# WARUM KEIN "location /": Plesk legt in der generierten Hauptdatei bereits',
+    '# einen an. Zwei gleiche Locations im selben server-Block brechen nginx mit',
+    '# "duplicate location "/"" ab - und zwar erst beim naechsten Reload, also',
+    '# nachdem die Installation schon "fertig" gemeldet wurde.',
+    '#',
+    '# Die Regex-Location trifft alles AUSSER dem internen Static-Pfad von Plesk.',
+    '# Der Ausschluss ist nötig, sonst würden Plesk-Statikdateien und das',
+    '# Webmail-Theme durch den Dienst geleitet und kaemen nie an.',
+    'location ~ ^/(?!internal-nginx-static-location).*$ {',
+    `    proxy_pass http://127.0.0.1:${port};`,
+    '    proxy_http_version 1.1;',
+    '    proxy_set_header Host $host;',
+    '    proxy_set_header X-Real-IP $remote_addr;',
+    '    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+    '    proxy_set_header X-Forwarded-Proto $scheme;',
+    '    proxy_buffering off;',
+    '    proxy_read_timeout 300s;',
     '}',
   ];
-  if (websocket) {
-    zeilen.push(
-      '',
-      '# WebSocket fuer die Live-Synchronisation. Ohne diesen Block nimmt das',
-      '# Webfront Laenger-Aenderungen erst nach einem Neuladen an.',
-      'location /notifications/hub {',
-      `    proxy_pass http://127.0.0.1:${port};`,
-      '    proxy_http_version 1.1;',
-      '    proxy_set_header Upgrade $http_upgrade;',
-      '    proxy_set_header Connection "Upgrade";',
-      '    proxy_set_header Host $host;',
-      '    proxy_set_header X-Real-IP $remote_addr;',
-      '    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
-      '    proxy_set_header X-Forwarded-Proto $scheme;',
-      '}',
-    );
-  }
-  return zeilen.join('\n') + '\n';
+
+  return [...kopf, ...hub, ...allgemein].join('\n') + '\n';
 }
 
 // --- Vhost einrichten (1.8.0) ----------------------------------------------
@@ -2324,6 +2343,26 @@ async function richteVhostEin({ domain, port, dienst, proxyArt, logFn }) {
     };
   }
   logFn(`Erreichbarkeit: ${domain} zeigt jetzt auf 127.0.0.1:${port} (${ziel}).`);
+
+  // Bei Plesk muss die Domain-Conf neu zusammengesetzt werden, BEVOR nginx
+  // sie liest. vhost_nginx.conf ist eine Beilage, die Plesk in die generierte
+  // Hauptdatei EINBINDET - sie steht nicht fuer sich. Ohne diesen Schritt
+  // sieht nginx beim Reload nur den alten Stand und meldet Erfolg fuer eine
+  // Aenderung, die nicht angekommen ist.
+  if (proxyArt === 'plesk-nginx') {
+    const reconf = await runCmd('sudo', ['-n', '/usr/local/psa/admin/bin/httpdmng',
+      '--reconfigure-domain', domain]);
+    if (!reconf.ok) {
+      const weg = await runCmd('sudo', ['-n', INSTALL_HELPER, 'cleanup-path', ziel]);
+      return {
+        ok: false,
+        grund: `Die Domain-${'Konfiguration'} von ${domain} wurde nicht neu erzeugt: `
+          + `${reconf.stderr || reconf.out || 'unbekannt'}. `
+          + (weg.ok ? 'Die Datei wurde wieder entfernt.' : 'Zurücknehmen fehlgeschlagen.'),
+      };
+    }
+    logFn(`Erreichbarkeit: Domain-Konfiguration für ${domain} neu erzeugt.`);
+  }
 
   // Testen. Bei Plesk ist das offizielle Werkzeug nginx-config -T; ein
   // direktes "nginx -t" wuerde an der Plesk-Topologie vorbeipruefen.
