@@ -19,5 +19,18 @@
   },
   "ports": {
     "web": 2283
+  },
+  "zugang": {
+    "domainPflicht": true,
+    "tlsPflicht": true,
+    "proxyPflicht": true,
+    "signups": "aus",
+    "erlaubteModi": [
+      "public",
+      "intern"
+    ],
+    "standardModus": "public",
+    "envVariable": "IMMICH_PUBLIC_URL",
+    "websocket": false
   }
 }

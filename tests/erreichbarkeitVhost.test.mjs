@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { vhostZielFuer, vhostBlock } from '../app/installer.js';
 
+const readFileSync = fs.readFileSync;
+const REPO = new URL('../', import.meta.url).pathname;
+
 // ---------------------------------------------------------------------------
 // Erreichbarkeit herstellen (1.8.0)
 //
@@ -164,4 +167,88 @@ test('richteVhostEin entfernt die Datei auch, wenn die Domain-Conf scheitert', (
   const zweig = rumpf.slice(rumpf.indexOf('if (!reconf.ok)'), rumpf.indexOf('logFn(`Erreichbarkeit: Domain-Konfiguration'));
   assert.ok(zweig.length > 0, 'kein Zweig fuer gescheiterte Domain-Conf');
   assert.match(zweig, /cleanup-path/, 'Datei bleibt liegen, obwohl die Domain-Conf nicht neu kam');
+});
+
+// ---------------------------------------------------------------------------
+// Immich: Vhost ohne WebSocket-Block (2026-12-16)
+//
+// Immich laeuft auf ghcr.io und hat keinen Socket.IO-Endpunkt - am laufenden
+// Container liefert /socket.io/ die normale HTML-Seite. Ein fest verdrahteter
+// Hub-Block (aus Vaultwarden) waere fuer Immich eine Umleitung auf einen Pfad,
+// den es dort nicht gibt.
+// ---------------------------------------------------------------------------
+
+test('WebSocket-Pfad kommt vom Aufrufer, nicht fest verdrahtet', () => {
+  const block = vhostBlock({ port: 2283, dienst: 'immich', websocket: true, websocketPfad: '/api/socket' });
+  assert.match(block, /location = \/api\/socket \{/);
+  assert.doesNotMatch(block, /notifications\/hub/,
+    'der Vaultwarden-Pfad darf bei anderem Wunsch nicht mitgeschrieben werden');
+});
+
+test('Immich-Rack wuenscht keinen WebSocket-Block', () => {
+  const rack = JSON.parse(readFileSync(`${REPO}racks/immich.rack.json`, 'utf8'));
+  assert.equal(rack.zugang?.websocket, false,
+    'Immich hat keinen Socket.IO-Endpunkt - der Block waere eine Umleitung ins Nichts');
+  assert.match(vhostBlock({ port: rack.ports.web, dienst: rack.id, websocket: rack.zugang.websocket }),
+    /proxy_pass http:\/\/127\.0\.0\.1:2283;/);
+});
+
+test('vom Rack bis in den Block: websocket:false erzeugt keinen Hub-Eintrag', () => {
+  // Der Aufrufer in installer.js liest rack.zugang.websocket. Diese Kette
+  // (Rack -> Aufrufer -> Block) ist der Teil, der leicht ungeprueft bleibt.
+  const rack = JSON.parse(readFileSync(`${REPO}racks/immich.rack.json`, 'utf8'));
+  const block = vhostBlock({
+    port: rack.ports.web,
+    dienst: rack.id,
+    websocket: rack.zugang?.websocket !== false,
+    websocketPfad: rack.zugang?.websocketPfad ?? '/notifications/hub',
+  });
+  assert.doesNotMatch(block, /location = /, 'kein eigener location-Block fuer Immich');
+  assert.match(block, /location ~ \^\/\(\?!internal-nginx-static-location\)/, 'der allgemeine Regex muss bleiben');
+});
+
+test('Vaultwarden behaelt seinen Hub-Pfad als Standard', () => {
+  // Gegenprobe: die Verallgemeinerung darf den bestehenden Dienst nicht
+  // verschlechtern. Ohne websocketPfad muss weiter /notifications/hub stehen.
+  const rack = JSON.parse(readFileSync(`${REPO}racks/vaultwarden.rack.json`, 'utf8'));
+  const block = vhostBlock({ port: 8222, dienst: 'vaultwarden', websocket: rack.zugang?.websocket !== false });
+  assert.match(block, /location = \/notifications\/hub \{/);
+});
+
+// ---------------------------------------------------------------------------
+// Die Nutzung, nicht nur die Funktion (2026-12-16).
+//
+// M2/M3 sind durchgelaufen: ich hatte den Block und das Rack geprueft, aber
+// nicht die Zeile in installer.js, die beides verbindet. Mit
+// "websocket: true" fest verdrahtet blieben alle Tests gruen - und Immich
+// haette einen Hub-Block auf einen Pfad bekommen, den es nicht gibt.
+// Genau das Muster aus AGENTS.md: die Kette ist so stark wie ihr
+// ungepruefter Abschnitt.
+// ---------------------------------------------------------------------------
+
+test('der Aufrufer liest websocket und websocketPfad aus dem Rack', () => {
+  const quelle = fs.readFileSync(new URL('../app/installer.js', import.meta.url), 'utf8');
+  const start = quelle.indexOf('vhost = await richteVhostEin({');
+  assert.ok(start > 0, 'Aufruf von richteVhostEin nicht gefunden');
+  const rumpf = quelle.slice(start, quelle.indexOf('});', start));
+
+  // Die Bedingung muss am Rack haengen, nicht an einem Literal.
+  assert.match(rumpf, /websocket: rack\.zugang\?\.websocket !== false/,
+    'websocket wird nicht aus dem Rack gelesen (Literal statt Bedingung?)');
+  assert.match(rumpf, /websocketPfad: rack\.zugang\?\.websocketPfad \?\? '\/notifications\/hub'/,
+    'websocketPfad wird nicht aus dem Rack gelesen');
+});
+
+test('der Aufruf reicht beide Werte an richteVhostEin weiter', () => {
+  // richteVhostEin muss sie auch ANNEHMEN - sonst ist die Zeile im Aufrufer
+  // wirkungslos, und der Block faellt still auf den Standard zurueck.
+  const quelle = fs.readFileSync(new URL('../app/installer.js', import.meta.url), 'utf8');
+  const sig = quelle.slice(quelle.indexOf('async function richteVhostEin({'));
+  assert.match(sig.slice(0, 300), /websocket = true/,
+    'richteVhostEin nimmt websocket nicht an');
+  assert.match(sig.slice(0, 300), /websocketPfad = '\/notifications\/hub'/,
+    'richteVhostEin nimmt websocketPfad nicht an');
+  // und den Block damit bauen, nicht mit true.
+  assert.match(sig.slice(0, 2000), /vhostBlock\(\{ port, dienst, websocket, websocketPfad \}\)/,
+    'der Block wird nicht mit den durchgereichten Werten gebaut');
 });

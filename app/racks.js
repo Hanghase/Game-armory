@@ -222,10 +222,19 @@ function validateRack(rack, filename, warnings) {
     if (z === null || typeof z !== 'object' || Array.isArray(z)) {
       fail(filename, 'zugang muss ein Objekt sein');
     }
+    // websocket/websocketPfad seit 2026-12-16: Vaultwarden synchronisiert
+    // ueber /notifications/hub, Immich hat keinen solchen Endpunkt. Ein fest
+    // verdrahteter Pfad waere fuer jedes weitere Rack eine Umleitung ins Nichts.
     const erlaubt = ['domainPflicht', 'tlsPflicht', 'proxyPflicht', 'signups',
-      'erlaubteModi', 'standardModus', 'envVariable'];
+      'erlaubteModi', 'standardModus', 'envVariable', 'websocket', 'websocketPfad'];
     for (const f of Object.keys(z)) {
       if (!erlaubt.includes(f)) fail(filename, `zugang.${f} ist unbekannt (erlaubt: ${erlaubt.join(', ')})`);
+    }
+    if (z.websocket !== undefined && typeof z.websocket !== 'boolean') {
+      fail(filename, `zugang.websocket muss boolean sein (ist: ${JSON.stringify(z.websocket)})`);
+    }
+    if (z.websocketPfad !== undefined && z.websocketPfad !== null && typeof z.websocketPfad !== 'string') {
+      fail(filename, `zugang.websocketPfad muss ein String sein (ist: ${JSON.stringify(z.websocketPfad)})`);
     }
     if (typeof z.domainPflicht !== 'boolean') {
       fail(filename, 'zugang.domainPflicht muss boolean sein');

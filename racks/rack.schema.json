@@ -357,6 +357,17 @@
             "null"
           ],
           "description": "Name der Variable, die die oeffentliche URL bekommt (z.B. 'DOMAIN' bei Vaultwarden). Wird beim Anlegen geschrieben, damit der Dienst seine eigenen Links richtig baut."
+        },
+        "websocket": {
+          "type": "boolean",
+          "description": "true = der Dienst synchronisiert ueber einen WebSocket-Pfad, der VOR dem allgemeinen Regex stehen muss (Vaultwarden: /notifications/hub). false = kein solcher Endpunkt; ein Block darauf waere eine Umleitung ins Nichts (Immich, 2026-12-16)."
+        },
+        "websocketPfad": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Der Pfad des WebSocket-Endpunkts. Nur wirksam, wenn websocket nicht false ist. Standard /notifications/hub (Vaultwarden)."
         }
       }
     }

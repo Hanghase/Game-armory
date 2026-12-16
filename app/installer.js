@@ -2061,6 +2061,14 @@ export async function installFromCompose(
       port,
       dienst: rack.id,
       proxyArt: rack.zugang?.proxyArt ?? 'plesk-nginx',
+      // NICHT JEDER DIENST HAT EINEN WEBSOCKET-ENDPUNKT (2026-12-16).
+      // Vaultwarden synchronisiert ueber /notifications/hub; ohne den Block
+      // bleibt die Live-Sync stumm. Immich hat keinen solchen Pfad - dort
+      // liefert /socket.io/ die normale HTML-Seite (am laufenden Dienst geprueft).
+      // Ein Block auf einen Pfad, den der Dienst nicht kennt, ist kein
+      // WebSocket, sondern eine Umleitung ins Nichts.
+      websocket: rack.zugang?.websocket !== false,
+      websocketPfad: rack.zugang?.websocketPfad ?? '/notifications/hub',
       logFn,
     });
   }
@@ -2246,10 +2254,15 @@ export function vhostZielFuer(domain, art) {
 // X-Forwarded-Proto baut es Links mit http, ohne Host kommt das WebSocket-
 // Upgrade nicht durch und die Live-Synchronisation bleibt stumm.
 //
+// Der WebSocket-Block ist OPTIONAL (2026-12-16): Vaultwarden braucht
+// /notifications/hub, Immich nicht. Der Pfad kommt vom Aufrufer, weil er
+// dienstspezifisch ist - ein fest verdrahteter Pfad waere fuer jedes andere
+// Rack eine Umleitung auf einen Endpunkt, den es dort nicht gibt.
+//
 // `upgradeMap` wird einmal pro nginx-Config gebraucht, nicht pro Domain -
 // deshalb steht die Variable im Block nur dann, wenn der Aufrufer sie
 // ausserhalb setzt. Innerhalb eines server-Blocks ist `map` verboten.
-export function vhostBlock({ port, dienst, websocket = true }) {
+export function vhostBlock({ port, dienst, websocket = true, websocketPfad = '/notifications/hub' }) {
   const kopf = [
     '# Von Game-Armory geschrieben (Erreichbarkeit bei der Erstinstallation).',
     '# Diese Datei wird von Plesk EINGEBUNDEN, nicht erzeugt - sie uebersteht',
@@ -2261,10 +2274,10 @@ export function vhostBlock({ port, dienst, websocket = true }) {
   // allgemeine Block vor dem Hub, landet der WebSocket in ihm und handelt kein
   // Upgrade aus - die Live-Synchronisation bleibt stumm, ohne Fehlermeldung.
   const hub = websocket ? [
-    '# WebSocket fuer die Live-Synchronisation. MUSS VOR dem allgemeinen Regex',
-    '# stehen: nginx nimmt den ersten passenden Regex, und alles andere faellt',
-    '# sonst in den Block darunter, der kein Upgrade aushandelt.',
-    'location = /notifications/hub {',
+    '# WebSocket. MUSS VOR dem allgemeinen Regex stehen: nginx nimmt den ersten',
+    '# passenden Regex, und alles andere faellt sonst in den Block darunter, der',
+    '# kein Upgrade aushandelt.',
+    `location = ${websocketPfad} {`,
     `    proxy_pass http://127.0.0.1:${port};`,
     '    proxy_http_version 1.1;',
     '    proxy_set_header Upgrade $http_upgrade;',
@@ -2311,7 +2324,7 @@ export function vhostBlock({ port, dienst, websocket = true }) {
 //
 // Beim Testen wird die Config NICHT neu geladen: `nginx -t` liest sie, mehr
 // nicht. Erst wenn nginx sie akzeptiert, bekommt es das Signal.
-async function richteVhostEin({ domain, port, dienst, proxyArt, logFn }) {
+async function richteVhostEin({ domain, port, dienst, proxyArt, websocket = true, websocketPfad = '/notifications/hub', logFn }) {
   const ziel = vhostZielFuer(domain, proxyArt);
   if (!ziel) {
     return {
@@ -2321,7 +2334,7 @@ async function richteVhostEin({ domain, port, dienst, proxyArt, logFn }) {
     };
   }
 
-  const block = vhostBlock({ port, dienst, websocket: true });
+  const block = vhostBlock({ port, dienst, websocket, websocketPfad });
 
   // Das Verzeichnis muss existieren. write-file scheitert bei fehlendem
   // Elternverzeichnis (ENOENT), und das liest sich wie ein Rechteproblem.
