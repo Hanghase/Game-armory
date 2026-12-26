@@ -75,6 +75,17 @@ export const PERMISSIONS = [
   // Startbelegung NUR superuser - steht deshalb bewusst NICHT in ADMIN_PERMS.
   // Betreiber koennen es in der Rechteverwaltung weitergeben.
   { perm: 'audit.read',             label: 'Audit-Spur lesen',          group: 'Einstellungen & System' },
+  // Zwei-Faktor-Anmeldung (2026-12-24)
+  // Drei Rechte, weil drei verschiedene Dinge: das eigene Konto pflegen,
+  // die Pflicht fuer alle verordnen, und bei ANDEREN zuruecksetzen. Wer sich
+  // selbst schuetzt, soll nicht fuer alle entscheiden duerfen - und wer fuer
+  // alle entscheidet, soll nicht stillschweigend fremde Faktoren loeschen.
+  { perm: 'auth.2fa.own',           label: 'Eigenes 2FA verwalten',     group: 'Anmeldung' },
+  // Startbelegung nur admin/superuser (steht NICHT in MODERATOR_PERMS).
+  { perm: 'auth.2fa.enforce',       label: '2FA-Pflicht festlegen',     group: 'Anmeldung' },
+  // Startbelegung NUR superuser - bewusst NICHT in ADMIN_PERMS. Ein
+  // Fremd-Reset der Anmeldung ist der Weg am zweiten Faktor vorbei.
+  { perm: 'auth.2fa.reset',         label: '2FA bei anderen zurücksetzen', group: 'Anmeldung' },
   // Nutzer
   { perm: 'user.read',              label: 'Nutzer lesen',              group: 'Nutzer' },
   { perm: 'user.create',            label: 'Nutzer anlegen',            group: 'Nutzer' },
@@ -141,17 +152,25 @@ const ADMIN_PERMS = [
   // Bewusst NICHT an moderator/friend: ein Konsolen-Befehl kann Spieler
   // aussperren (ban) oder Rechte vergeben (op). friend hat nur console.read.
   'sword.console.write',
+  // 2FA-Pflicht fuer alle verordnen - admin, nicht moderator. Ein Moderator
+  // verwaltet Server, nicht die Anmeldung des Betriebs.
+  'auth.2fa.enforce',
 ];
 
 // superuser: ALLES (wird hier nur zur Vollstaendigkeit/Doku gelistet; der
 // Check liefert fuer superuser ohnehin IMMER true).
 const SUPERUSER_PERMS = PERM_NAMES.slice();
 
+// Das eigene 2FA fuehrt JEDE Rolle - abgesperrt wird die eigene Anmeldung,
+// nicht die Verwaltung. Steht deshalb in jeder Zeile, auch bei den Rollen,
+// die sonst fast nichts duerfen. Felix' Entscheidung 2026-12-22: alle Rollen.
+const OWN_2FA = ['auth.2fa.own'];
+
 export const DEFAULT_MATRIX = {
-  strangerdanger: [],                                                  // nur Basis-Zugriff, KEIN Katalog-Recht
-  friend:         ['sword.control.start', 'sword.console.read'],       // darf starten UND zuschauen (heute Level 1+)
-  moderator:      MODERATOR_PERMS,
-  admin:          ADMIN_PERMS,
+  strangerdanger: [...OWN_2FA],                                        // nur Basis-Zugriff, KEIN Katalog-Recht
+  friend:         [...OWN_2FA, 'sword.control.start', 'sword.console.read'], // darf starten UND zuschauen (heute Level 1+)
+  moderator:      [...OWN_2FA, ...MODERATOR_PERMS],
+  admin:          [...OWN_2FA, ...ADMIN_PERMS],
   superuser:      SUPERUSER_PERMS,
 };
 
@@ -170,7 +189,12 @@ export const DEFAULT_MATRIX = {
 // 8 (2026-11-26): Recht audit.read aufgenommen (Audit-Spur lesen). Nur
 //   superuser in der Startbelegung; die Routen pruefen ab jetzt dieses Recht
 //   statt settings.read/user.read, damit es sichtbar und vergebbar ist.
-export const PERMISSIONS_SEED_VERSION = 8;
+// 9 (2026-12-24): 2FA aufgenommen - auth.2fa.own (alle Rollen),
+//   auth.2fa.enforce (admin+superuser), auth.2fa.reset (nur superuser).
+//   Ohne Erhoehung kennt eine bestehende Installation die drei Rechte nicht,
+//   und niemand koennte sein eigenes 2FA einrichten - die Faehigkeit waere
+//   eingebaut und trotzdem unerreichbar.
+export const PERMISSIONS_SEED_VERSION = 9;
 
 // --- Migration / Init (deterministisch, selbstheilend, idempotent) ---------
 // Mechanismus (Begruendung):

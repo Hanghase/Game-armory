@@ -170,3 +170,37 @@ function escapeHtml(s) {
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
   ));
 }
+
+// Notfall-Code fuer die Zwei-Faktor-Anmeldung (2026-12-25).
+//
+// Nur fuer Konten, die sich sonst nicht mehr anmelden koennen (Geraet weg).
+// Der Code ersetzt den zweiten Faktor EINMAL; danach muss neu eingerichtet
+// werden. Deshalb steht das auch in der Mail: wer sie findet, soll wissen,
+// dass sie nichts dauerhaft abschaltet.
+export async function sendZweiFaktorCode(to, code, username, expiresMinutes) {
+  const subject = 'Game-Armory: Code für die Zwei-Faktor-Anmeldung';
+  const text = [
+    `Hallo ${username},`,
+    '',
+    'für deinen Game-Armory-Zugang wurde ein Einmal-Code angefordert, weil die',
+    'Authenticator-App nicht zur Hand war.',
+    '',
+    `    ${code}`,
+    '',
+    `Der Code gilt ${expiresMinutes} Minuten und funktioniert genau einmal.`,
+    '',
+    'Nach dieser Anmeldung ist die Zwei-Faktor-Anmeldung NICHT mehr aktiv -',
+    'du richtest sie bei der nächsten Anmeldung neu ein.',
+    '',
+    'Wenn du das nicht angefordert hast, ändere dein Passwort: jemand kennt es.',
+  ].join('\n');
+  const html = `<p>Hallo ${escapeHtml(username)},</p>
+<p>fuer deinen <strong>Game-Armory</strong>-Zugang wurde ein Einmal-Code angefordert,
+weil die Authenticator-App nicht zur Hand war.</p>
+<p style="font-size:22px;letter-spacing:3px;font-family:monospace"><strong>${escapeHtml(code)}</strong></p>
+<p>Der Code gilt <strong>${expiresMinutes} Minuten</strong> und funktioniert genau einmal.</p>
+<p>Nach dieser Anmeldung ist die Zwei-Faktor-Anmeldung <strong>nicht mehr aktiv</strong> -
+du richtest sie bei der naechsten Anmeldung neu ein.</p>
+<p>Wenn du das nicht angefordert hast, aendere dein Passwort: jemand kennt es.</p>`;
+  return sendMail({ to, subject, text, html });
+}

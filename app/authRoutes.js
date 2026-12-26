@@ -3,17 +3,26 @@
 
 import { Router } from 'express';
 import { wrapRouter } from './routeWrap.js';
-import { isMailReady, sendPasswordResetMail } from './mailer.js';
+import { isMailReady, sendPasswordResetMail, sendZweiFaktorCode } from './mailer.js';
 import {
   verifyLogin, createSession, destroySession, getSessionUser,
   requireAuth, requirePerm, hasUsers, createUser, getUserPrefs, setUserPrefs,
   listUsers, deleteUser, setRole, countSuperusers, getRole, changeOwnPassword, setUserPassword, ROLE_LEVEL,
-  createAuthToken, consumeAuthToken, setUserEmail, getUserByEmail, getUserById, pruneAuthTokens,
+  destroyAllSessions,
+  createAuthToken, consumeAuthToken, peekAuthToken, setUserEmail, getUserByEmail, getUserById, pruneAuthTokens,
   loginBanRemainingMs, recordLoginFailure, clearLoginFailures,
   validatePassword,
 } from './auth.js';
-import { getLoginGuardConfig } from './settings.js';
+import { getLoginGuardConfig, getSetting, setSetting } from './settings.js';
 import { getPermissionsForRole, getMatrix, setPermission, roleHasPerm, ROLES, PERMISSIONS } from './permissions.js';
+import {
+  beginTotpSetup, confirmTotpSetup, getTotpState, isTotpEnabled,
+  verifySecondFactor, resetTotp, countBackupCodes, generateBackupCodes,
+  TOTP_BACKUP_CODE_COUNT,
+  merkeNotfallCode,
+  pruefeNotfallCode,
+  notfallLiegtVor,
+} from './totp.js';
 import { audit, AUDIT_ACTIONS, letzteAnmeldungen } from './auditLog.js';
 
 const COOKIE_NAME = 'armory_session';
@@ -199,10 +208,209 @@ authRouter.post('/login', async (req, res) => {
     return res.status(401).json({ error: 'Falscher Benutzername oder Passwort' });
   }
   clearLoginFailures(ip);
+
+  // --- Zweiter Faktor (2026-12-24) -----------------------------------------
+  // Das Passwort allein erzeugt KEINE Session mehr, wenn 2FA aktiv ist.
+  // Statt Cookie kommt ein kurzlebiger challenge-Token zurueck; erst
+  // /login/totp erzeugt die Session. Damit liegt die Session-Erzeugung
+  // weiterhin an genau EINER Stelle, nur eben einen Schritt spaeter.
+  //
+  // Kein Hinweis im Response, ob ein Konto 2FA hat: wer hier fragt, hat das
+  // Passwort schon - aber die Unterscheidung "Konto ohne 2FA" gegen "Konto
+  // mit 2FA" verraet, welche Konten sich lohnen.
+  if (isTotpEnabled(user.id)) {
+    const challenge = createAuthToken(user.id, 'totp-challenge', 5);
+    console.log(`[auth] 2FA-Challenge ausgestellt: user=${user.username} ip=${ip}`);
+    // Notfall-Weg (2026-12-25): NUR der Superuser darf sich per Mail einen
+    // Einmal-Code schicken lassen. Ob der Weg ueberhaupt offen ist, wird hier
+    // gemessen und nicht im Frontend geraten - ohne SMTP oder ohne Adresse
+    // gibt es ihn nicht. Der Hinweis erscheint erst NACH korrektem Passwort,
+    // verraet also nichts an jemanden, der nur den Namen kennt.
+    const mitAdresse = user.role === 'superuser' && isMailReady() && Boolean(user.email);
+    return res.json({
+      ok: false,
+      needTotp: true,
+      challenge: challenge.token,
+      expiresMinutes: challenge.expiresMinutes,
+      ...(mitAdresse ? { mailNotfall: true, mailAn: maskiereMail(user.email) } : {}),
+    });
+  }
+
+  // Pflicht-Fall: 2FA ist verlangt, aber noch nicht eingerichtet. Ein
+  // "falscher Code" waere hier eine Sackgasse - der Nutzer bekommt ein
+  // Setup-Token und MUSS die Einrichtung abschliessen, bevor es weitergeht.
+  if (twoFactorRequired() && !isTotpEnabled(user.id)) {
+    const challenge = createAuthToken(user.id, 'totp-setup', 15);
+    console.log(`[auth] 2FA-Pflicht, Einrichtung offen: user=${user.username} ip=${ip}`);
+    return res.json({ ok: false, needTotpSetup: true, challenge: challenge.token, expiresMinutes: challenge.expiresMinutes });
+  }
+
+  finishLogin(res, req, user, ip);
+});
+
+// Die einzige Stelle, die aus einer Session ein Cookie macht. Ausgelagert,
+// weil jetzt ZWEI Wege hier ankommen (Login ohne 2FA, Login mit Code).
+// EINE Stelle fuer die Session-Erzeugung. `extra` traegt nur Ausnahmen in der
+// Antwort (z.B. needTotpSetup nach dem Notfall-Code) - die Session selbst
+// entsteht hier, damit kein Umbau einen zweiten Weg baut, der das Cookie falsch
+// setzt oder die Audit-Zeile vergisst.
+function finishLogin(res, req, user, ip, extra = {}) {
   const token = createSession(user.id);
   res.cookie(COOKIE_NAME, token, cookieOptions(req));
   audit({ action: AUDIT_ACTIONS.LOGIN_OK, user, ip });
-  res.json({ ok: true, user });
+  res.json({ ok: true, user, ...extra });
+}
+
+// Zeigt genug, um die eigene Adresse zu erkennen, aber nicht genug, um sie
+// mitzulesen: "fe***@example.org". Der Notfall-Knopf soll nicht verraten, an
+// welche Adresse die Mail geht - nur dass es die richtige ist.
+function maskiereMail(mail) {
+  const s = String(mail ?? '');
+  const at = s.lastIndexOf('@');
+  if (at < 1) return '***';
+  const lokal = s.slice(0, at);
+  const domain = s.slice(at);
+  const sichtbar = lokal.slice(0, 2);
+  return `${sichtbar}${'*'.repeat(Math.max(3, lokal.length - 2))}${domain}`;
+}
+
+// Pflicht-Schalter: ein Setting, kein Schema-Feld. Default 0 = freiwillig.
+function twoFactorRequired() {
+  return getSetting('auth_2fa_required') === '1';
+}
+
+// --- Zweiter Faktor: Code einloesen ---------------------------------------
+// Kein requireAuth: hier gibt es noch KEINE Session, nur einen Challenge-Token.
+// Deshalb dieselben Schutzmassnahmen wie beim Login (Rate-Limit), sonst waere
+// der 6-stellige Code in Sekunden durchprobiert.
+authRouter.post('/login/totp', async (req, res) => {
+  const ip = req.ip;
+  if (loginBanRemainingMs(ip) > 0) {
+    return res.status(429).json({ error: 'Zu viele Versuche, versuche es später wieder' });
+  }
+  const gate = checkRate(`totp:${ip}`, RATE_MAX_PER_ACCOUNT);
+  if (!gate.ok) {
+    res.set('Retry-After', String(Math.ceil((gate.retryMs ?? RATE_WINDOW_MS) / 1000)));
+    return res.status(429).json({ error: 'Zu viele Versuche, versuche es später wieder' });
+  }
+
+  const { challenge, code } = req.body ?? {};
+  const consumed = consumeAuthToken(challenge, 'totp-challenge');
+  if (!consumed) {
+    // Abgelaufen, schon benutzt oder erfunden - in allen Faellen derselbe Satz.
+    return res.status(401).json({ error: 'Anmeldung abgelaufen, bitte neu anmelden' });
+  }
+  const user = getUserById(consumed.userId);
+  if (!user) return res.status(401).json({ error: 'Anmeldung abgelaufen, bitte neu anmelden' });
+
+  // Notfall-Code aus der Mail zuerst: er ersetzt den Faktor EINMAL und raeumt
+  // ihn danach ab. Nur pruefen, wenn ein solcher Code ueberhaupt angefordert
+  // wurde - sonst wuerde jeder Tippfehler als "Notfall" gezaehlt.
+  if (notfallLiegtVor()) {
+    const notfall = pruefeNotfallCode(user.id, code);
+    if (notfall.ok) {
+      resetTotp(user.id);
+      destroyAllSessions(user.id);
+      console.warn(`[auth] Anmeldung mit Notfall-Code, 2FA abgeraeumt: user=${user.username} ip=${ip}`);
+      audit({
+        action: AUDIT_ACTIONS.LOGIN_OK,
+        user,
+        target: `login:${user.username}:notfallcode`,
+        detail: { zweiFaktorAbgeraeumt: true },
+        ip,
+      });
+      clearLoginFailures(ip);
+      // needTotpSetup: das Frontend fuehrt direkt in die Einrichtung, statt auf
+      // eine Seite, die erst nach einem Neuladen merkt, dass 2FA weg ist.
+      return finishLogin(res, req, user, ip, { zweiFaktorAbgeraeumt: true, needTotpSetup: true });
+    }
+    // Ein falscher Notfall-Code zaehlt wie ein falscher TOTP-Code (weiter unten).
+  }
+
+  const result = await verifySecondFactor(user.id, code);
+  if (!result.ok) {
+    bumpRate(`totp:${ip}`, RATE_MAX_PER_ACCOUNT);
+    const guard = getLoginGuardConfig();
+    const { banned } = recordLoginFailure(ip, guard);
+    console.warn(`ARMORY_LOGIN_FAIL ip=${ip} user=${user.username} faktor=2`);
+    audit({
+      action: AUDIT_ACTIONS.LOGIN_FAIL,
+      result: 'fail',
+      target: `login:${user.username}:2fa`,
+      detail: { gesperrt: banned, weg: 'totp' },
+      ip,
+    });
+    if (banned) return res.status(429).json({ error: 'Zu viele Versuche, versuche es später wieder' });
+    return res.status(401).json({ error: result.error ?? 'Code stimmt nicht' });
+  }
+
+  clearLoginFailures(ip);
+  // Ein verbrauchter Backup-Code ist eine Zeile wert: das ist der Fall, in dem
+  // jemand ohne Handy drin war - oder jemand mit einem gestohlenen Zettel.
+  if (result.way === 'backup') {
+    console.warn(`[auth] Login mit Ersatzcode: user=${user.username} ip=${ip} rest=${result.remaining}`);
+    audit({
+      action: AUDIT_ACTIONS.LOGIN_OK,
+      user,
+      target: `login:${user.username}:backupcode`,
+      detail: { verbleibend: result.remaining },
+      ip,
+    });
+  }
+  finishLogin(res, req, user, ip);
+});
+
+// --- Zweiter Faktor: Einrichtung abschliessen -----------------------------
+// Gilt fuer den Pflicht-Fall (Setup erzwungen) und fuer die freiwillige
+// Einrichtung nach dem Login. Ein Token, zwei Wege.
+// Einrichtung waehrend der Anmeldung: hier gibt es NOCH KEINE Session, nur den
+// kurzlebigen totp-setup-challenge. Ohne diesen Endpunkt kaeme ein Konto unter
+// 2FA-Pflicht nicht an sein Secret heran (/2fa/setup verlangt eine Session) -
+// also genau die Sackgasse, die es nicht geben soll.
+authRouter.post('/login/totp/vorbereiten', (req, res) => {
+  const gate = checkRate(`totp:${req.ip}`, RATE_MAX_PER_ACCOUNT);
+  if (!gate.ok) {
+    res.set('Retry-After', String(Math.ceil((gate.retryMs ?? RATE_WINDOW_MS) / 1000)));
+    return res.status(429).json({ error: 'Zu viele Versuche, versuche es später wieder' });
+  }
+  const { challenge } = req.body ?? {};
+  const found = peekAuthToken(challenge, 'totp-setup');
+  if (!found) return res.status(401).json({ error: 'Einrichtung abgelaufen, bitte neu anmelden' });
+  const user = getUserById(found.userId);
+  if (!user) return res.status(401).json({ error: 'Einrichtung abgelaufen, bitte neu anmelden' });
+  if (isTotpEnabled(user.id)) {
+    return res.status(409).json({ error: 'Zwei-Faktor ist bereits eingerichtet' });
+  }
+  // peek statt consume: dieser Aufruf zeigt das Secret nur AN, er richtet
+  // nichts ein. Der Token muss fuer den Bestaetigungsschritt gueltig bleiben.
+  const setup = beginTotpSetup(user.id, user.username);
+  res.json(setup);
+});
+
+authRouter.post('/login/totp/setup', async (req, res) => {
+  const ip = req.ip;
+  const gate = checkRate(`totp:${ip}`, RATE_MAX_PER_ACCOUNT);
+  if (!gate.ok) {
+    res.set('Retry-After', String(Math.ceil((gate.retryMs ?? RATE_WINDOW_MS) / 1000)));
+    return res.status(429).json({ error: 'Zu viele Versuche, versuche es später wieder' });
+  }
+  const { challenge, code } = req.body ?? {};
+  const consumed = consumeAuthToken(challenge, 'totp-setup');
+  if (!consumed) return res.status(401).json({ error: 'Einrichtung abgelaufen, bitte neu anmelden' });
+  const user = getUserById(consumed.userId);
+  if (!user) return res.status(401).json({ error: 'Einrichtung abgelaufen, bitte neu anmelden' });
+
+  const result = await confirmTotpSetup(user.id, code);
+  if (!result.ok) {
+    bumpRate(`totp:${ip}`, RATE_MAX_PER_ACCOUNT);
+    return res.status(400).json({ error: result.error });
+  }
+  console.log(`[auth] 2FA eingerichtet: user=${user.username} ip=${ip}`);
+  audit({ action: AUDIT_ACTIONS.LOGIN_OK, user, target: `2fa:eingerichtet:${user.username}`, ip });
+  // Erst JETZT die Session - die Einrichtung ist Teil der Anmeldung.
+  const token = createSession(user.id);
+  res.cookie(COOKIE_NAME, token, cookieOptions(req));
+  res.json({ ok: true, user, backupCodes: result.backupCodes });
 });
 
 authRouter.post('/logout', (req, res) => {
@@ -219,7 +427,130 @@ authRouter.get('/me', (req, res) => {
   // Aufgeloeste Rechte mitliefern, damit das Frontend Knoepfe/Modals ueber die
   // Rechte-Matrix steuern kann (statt ueber die alte Rang-Leiter).
   const perms = getPermissionsForRole(user.role);
-  res.json({ user: { ...user, perms } });
+  // 2FA-Stand fuer das eigene Konto (nur ja/nein, NIE das Secret). Das
+  // Frontend entscheidet daran, ob es den Einrichtungs-Hinweis zeigt.
+  const zweiFaktor = { ...getTotpState(user.id), pflicht: twoFactorRequired() };
+  res.json({ user: { ...user, perms, zweiFaktor } });
+});
+
+// --- Eigenes 2FA verwalten (alle Rollen, Recht auth.2fa.own) --------------
+// Die Nutzer-ID kommt IMMER aus der Session, nie aus dem Body: sonst koennte
+// jeder am zweiten Faktor eines anderen schrauben.
+authRouter.get('/2fa', requirePerm('auth.2fa.own'), (req, res) => {
+  res.json({
+    ...getTotpState(req.user.id),
+    pflicht: twoFactorRequired(),
+    backupCodesUebrig: countBackupCodes(req.user.id),
+  });
+});
+
+// Einrichtung starten: liefert Secret + otpauth-URI EINMAL. Noch nicht aktiv -
+// erst der erste gueltige Code bestaetigt (confirmTotpSetup).
+authRouter.post('/2fa/setup', requirePerm('auth.2fa.own'), (req, res) => {
+  if (isTotpEnabled(req.user.id)) {
+    return res.status(409).json({ error: 'Zwei-Faktor ist bereits eingerichtet' });
+  }
+  const setup = beginTotpSetup(req.user.id, req.user.username);
+  audit({ action: AUDIT_ACTIONS.LOGIN_OK, user: req.user, target: `2fa:setup-begonnen`, ip: req.ip });
+  res.json(setup);
+});
+
+// Einrichtung bestaetigen, waehrend man eingeloggt ist (nicht ueber den
+// Login-Weg). Gleiche Pruefung, andere Tuere.
+authRouter.post('/2fa/confirm', requirePerm('auth.2fa.own'), async (req, res) => {
+  const result = await confirmTotpSetup(req.user.id, req.body?.code);
+  if (!result.ok) return res.status(400).json({ error: result.error });
+  audit({ action: AUDIT_ACTIONS.LOGIN_OK, user: req.user, target: `2fa:eingerichtet`, ip: req.ip });
+  res.json({ ok: true, backupCodes: result.backupCodes });
+});
+
+// Eigene Backup-Codes neu erzeugen. Nur bei aktivem 2FA, und der Aufrufer muss
+// den aktuellen Code kennen - sonst koennte eine gekaperte Session sich neue
+// Codes ausstellen und den Besitzer aussperren.
+authRouter.post('/2fa/backup-codes', requirePerm('auth.2fa.own'), async (req, res) => {
+  if (!isTotpEnabled(req.user.id)) {
+    return res.status(409).json({ error: 'Zwei-Faktor ist nicht eingerichtet' });
+  }
+  const check = await verifySecondFactor(req.user.id, req.body?.code);
+  if (!check.ok) return res.status(401).json({ error: 'Code stimmt nicht' });
+  const codes = generateBackupCodes(req.user.id);
+  audit({ action: AUDIT_ACTIONS.LOGIN_OK, user: req.user, target: `2fa:backupcodes-neu`, ip: req.ip });
+  res.json({ ok: true, backupCodes: codes });
+});
+
+// Eigenes 2FA abschalten. Bei aktiver Pflicht NICHT erlaubt - sonst waere die
+// Pflicht eine Empfehlung. Wer sie verordnet, muss sie zuerst aufheben.
+authRouter.post('/2fa/disable', requirePerm('auth.2fa.own'), async (req, res) => {
+  if (!isTotpEnabled(req.user.id)) {
+    return res.status(409).json({ error: 'Zwei-Faktor ist nicht eingerichtet' });
+  }
+  if (twoFactorRequired()) {
+    return res.status(409).json({ error: 'Zwei-Faktor ist für alle verpflichtend - ein Admin muss die Pflicht zuerst aufheben' });
+  }
+  const check = await verifySecondFactor(req.user.id, req.body?.code);
+  if (!check.ok) return res.status(401).json({ error: 'Code stimmt nicht' });
+  resetTotp(req.user.id);
+  console.log(`[auth] 2FA abgeschaltet: user=${req.user.username} ip=${req.ip}`);
+  audit({ action: AUDIT_ACTIONS.LOGIN_OK, user: req.user, target: `2fa:abgeschaltet`, ip: req.ip });
+  res.json({ ok: true });
+});
+
+// --- Pflicht-Schalter (Recht auth.2fa.enforce) ----------------------------
+authRouter.get('/2fa/pflicht', requirePerm('auth.2fa.enforce'), (req, res) => {
+  res.json({ pflicht: twoFactorRequired() });
+});
+
+authRouter.put('/2fa/pflicht', requirePerm('auth.2fa.enforce'), (req, res) => {
+  const pflicht = Boolean(req.body?.pflicht);
+  setSetting('auth_2fa_required', pflicht ? '1' : '0');
+  // Ein Schalter, der Menschen aussperrt, gehoert in die Spur - mit Akteur.
+  console.log(`[auth] 2FA-Pflicht ${pflicht ? 'AN' : 'AUS'} durch ${req.user.username}`);
+  audit({
+    action: AUDIT_ACTIONS.LOGIN_OK,
+    user: req.user,
+    target: `2fa:pflicht-${pflicht ? 'an' : 'aus'}`,
+    ip: req.ip,
+  });
+  res.json({ ok: true, pflicht });
+});
+
+// --- 2FA bei ANDEREN zuruecksetzen (Recht auth.2fa.reset) ----------------
+// Felix' Entscheidung 2026-12-24: ein Superuser darf das bei NORMALEN Nutzern.
+// "Normal" heisst: niedrigerer Rang. Deshalb steht die Rangpruefung HIER im
+// Handler und nicht nur im Recht - ein Recht allein weiss nichts von Raengen.
+//
+// Wer sich selbst zuruecksetzt, sperrt sich beim aktiven Pflicht-Schalter
+// selbst aus. Das ist erlaubt (es ist der eigene Fuss), aber es wird
+// protokolliert.
+authRouter.post('/users/:id/2fa/reset', requirePerm('auth.2fa.reset'), (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(404).json({ error: 'Benutzer nicht gefunden' });
+  const ziel = getUserById(id);
+  if (!ziel) return res.status(404).json({ error: 'Benutzer nicht gefunden' });
+
+  // Rangvergleich ueber die bestehende Leiter (ROLE_LEVEL), nicht neu erfunden.
+  const meinRang = ROLE_LEVEL[req.user.role] ?? -1;
+  const zielRang = ROLE_LEVEL[ziel.role] ?? 99;
+  if (zielRang >= meinRang && req.user.id !== ziel.id) {
+    return res.status(403).json({
+      error: 'Nur bei Benutzern mit niedrigerem Rang möglich',
+    });
+  }
+
+  const war = isTotpEnabled(ziel.id);
+  resetTotp(ziel.id);
+  // Sessions des Betroffenen verwerfen. Sonst bliebe eine alte Session ohne
+  // zweiten Faktor gueltig - der Reset waere nur auf dem Papier wirksam.
+  destroyAllSessions(ziel.id);
+  console.log(`[auth] 2FA zurückgesetzt: ${ziel.username} durch ${req.user.username} (war ${war ? 'aktiv' : 'inaktiv'})`);
+  audit({
+    action: AUDIT_ACTIONS.LOGIN_OK,
+    user: req.user,
+    target: `2fa:reset:${ziel.username}`,
+    detail: { warAktiv: war, zielRolle: ziel.role },
+    ip: req.ip,
+  });
+  res.json({ ok: true, warAktiv: war, sessionsBeendet: true });
 });
 
 // --- Darstellung je Nutzer --------------------------------------------------
@@ -407,6 +738,16 @@ authRouter.post('/users/:id/password', requirePerm('user.password'), async (req,
   if (!Number.isInteger(id)) return res.status(404).json({ error: 'Benutzer nicht gefunden' });
   const exists = listUsers().some((u) => u.id === id);
   if (!exists) return res.status(404).json({ error: 'Benutzer nicht gefunden' });
+  // Rangpruefung (2026-12-24). Vorher hing dieser Weg NUR am Recht
+  // user.password - ein admin damit haette das Passwort eines superuser
+  // setzen koennen und waere damit an der Rechte-Matrix vorbei. Gleiche
+  // Regel wie beim 2FA-Reset: nur gegen niedrigeren Rang.
+  const ziel = getUserById(id);
+  const meinRang = ROLE_LEVEL[req.user.role] ?? -1;
+  const zielRang = ROLE_LEVEL[ziel?.role] ?? 99;
+  if (zielRang >= meinRang && req.user.id !== id) {
+    return res.status(403).json({ error: 'Nur bei Benutzern mit niedrigerem Rang möglich' });
+  }
   try {
     await setUserPassword(id, newPassword);
     res.json({ ok: true });
@@ -553,3 +894,63 @@ authRouter.get('/mail-status', (req, res) => {
 wrapRouter(authRouter);
 
 export { ROLE_LEVEL };
+
+// --- Notfall-Weg fuer den Superuser: Einmal-Code per E-Mail (2026-12-25) ---
+//
+// Warum nur Superuser: Ein Admin kann jedes andere Konto zuruecksetzen - nur
+// sich selbst nicht, weil die Rangpruefung bei Gleichstand greift. Genau der
+// Fall, in dem das Geraet weg ist, hatte also keinen Weg. Die Server-Konsole
+// bleibt die letzte Instanz; dieser Weg ist der bequeme, wenn Mail laeuft.
+//
+// Warum EINMAL und nicht dauerhaft: nach der Anmeldung ueber den Mail-Code
+// wird 2FA abgeraeumt und muss neu eingerichtet werden. Sonst waere "Handy
+// verloren" ein bequemer Weg, den zweiten Faktor ganz loszuwerden.
+authRouter.post('/login/totp/notfall', async (req, res) => {
+  const ip = req.ip;
+  const gate = checkRate(`totpmail:${ip}`, RATE_MAX_PER_ACCOUNT);
+  if (!gate.ok) {
+    res.set('Retry-After', String(Math.ceil((gate.retryMs ?? RATE_WINDOW_MS) / 1000)));
+    return res.status(429).json({ error: 'Zu viele Versuche, versuche es später wieder' });
+  }
+  const { challenge } = req.body ?? {};
+  const found = peekAuthToken(challenge, 'totp-challenge');
+  if (!found) return res.status(401).json({ error: 'Anmeldung abgelaufen, bitte neu anmelden' });
+  const user = getUserById(found.userId);
+  if (!user) return res.status(401).json({ error: 'Anmeldung abgelaufen, bitte neu anmelden' });
+
+  // Drei Tore, alle gemessen statt angenommen. Ohne SMTP gibt es keinen Weg -
+  // das sagen wir KLAR, statt einen Knopf anzubieten, der ins Leere greift.
+  if (user.role !== 'superuser') {
+    return res.status(403).json({ error: 'Diesen Weg gibt es nur für den Superuser' });
+  }
+  if (!isMailReady()) {
+    return res.status(409).json({ error: 'E-Mail-Versand ist nicht eingerichtet - bitte über die Server-Konsole zurücksetzen' });
+  }
+  if (!user.email) {
+    return res.status(409).json({ error: 'Für dieses Konto ist keine E-Mail-Adresse hinterlegt - bitte über die Server-Konsole zurücksetzen' });
+  }
+
+  // Der alte Challenge wird entwertet, damit ein abgefangener Token nach dem
+  // Mail-Versand nicht parallel weiterbenutzt werden kann - und durch einen
+  // NEUEN ersetzt, den nur der Browser kennt, der den Code angefordert hat.
+  // Ohne diesen neuen Token waere der Mail-Weg eine Sackgasse: /login/totp
+  // braucht einen challenge, der alte ist weg.
+  consumeAuthToken(challenge, 'totp-challenge');
+  const neuer = createAuthToken(user.id, 'totp-challenge', 15);
+  // Der Code selbst liegt NICHT in der Datenbank - nur sein bcrypt-Hash in
+  // einer Datei neben dem 2FA-Schluessel. Wer die DB liest, kann sich damit
+  // nicht anmelden; wer die Datei liest, hat ohnehin alle Secrets.
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const token = createAuthToken(user.id, 'totp-mail', 15);
+  merkeNotfallCode(user.id, code);
+
+  try {
+    await sendZweiFaktorCode(user.email, code, user.username, 15);
+  } catch (err) {
+    console.error(`[auth] Notfall-Code konnte nicht verschickt werden: ${err.message}`);
+    return res.status(502).json({ error: 'Mail konnte nicht verschickt werden - bitte über die Server-Konsole zurücksetzen' });
+  }
+  console.log(`[auth] 2FA-Notfall-Code verschickt: user=${user.username} ip=${ip}`);
+  audit({ action: AUDIT_ACTIONS.LOGIN_OK, user, target: '2fa:notfall-code-angefordert', ip });
+  res.json({ ok: true, an: maskiereMail(user.email), expiresMinutes: 15, challenge: neuer.token });
+});

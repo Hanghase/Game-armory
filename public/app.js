@@ -1,6 +1,10 @@
 // Game-Armory - Panel-Frontend
 // Ausgelagert aus app.html (2026-10-23), damit die CSP script-src 'self'
 // ohne 'unsafe-inline' auskommt. Inhalt 1:1 uebernommen.
+//
+// Klassisches Skript. Der QR-Generator wird erst im Klick-Handler dynamisch
+// nachgeladen (import()) - Grund und Zusammenhang stehen in public/login.js:
+// als Modul blieb die Login-Seite stehen.
 
     const RANGEN = { strangerdanger: 'Stranger Danger', friend: 'Freund', moderator: 'Moderator', admin: 'Admin', superuser: 'Superuser' };
     const RANG_LEVEL = { strangerdanger: 0, friend: 1, moderator: 2, admin: 3, superuser: 4 };
@@ -1239,10 +1243,157 @@ function arsenalLabel(id) {
       if (tab === 'diagnose') loadDiagnostics();
       if (tab === 'perms') loadPermissions();
       if (tab === 'arsenals') loadArsenals();
+      if (tab === 'profile') loadZweiFaktor();
     }
 
     function closeProfile() {
       document.getElementById('profileModal').classList.remove('open');
+    }
+
+    // --- Zwei-Faktor-Anmeldung im Konto-Tab (2026-12-24) -------------------
+    // Der Zustand kommt vom Server. Das Frontend merkt sich NICHTS ueber den
+    // zweiten Faktor: es fragt nach jeder Aktion neu, damit ein Reset durch
+    // einen Admin nicht hinter einer veralteten Anzeige verschwindet.
+    let tfState = { eingerichtet: false, pflicht: false, backupCodesUebrig: 0 };
+
+    async function loadZweiFaktor() {
+      const hint = document.getElementById('tfHint');
+      if (!hint) return;
+      const { status, data } = await api('/api/auth/2fa');
+      const box = document.getElementById('tfActions');
+      if (status === 401) { hint.textContent = 'Nicht angemeldet.'; return; }
+      if (status === 403) {
+        // Ohne Recht auth.2fa.own (alte Session vor dem Update) kein Bereich.
+        hint.textContent = 'Für dieses Konto nicht verfügbar.';
+        box.style.display = 'none';
+        return;
+      }
+      if (status !== 200) { hint.textContent = data?.error ?? 'Status nicht abrufbar.'; return; }
+
+      tfState = data;
+      box.style.display = 'block';
+
+      const an = !!data.eingerichtet;
+      document.getElementById('tfEnableBtn').style.display = an ? 'none' : 'inline-block';
+      document.getElementById('tfCodesBtn').style.display = an ? 'inline-block' : 'none';
+      document.getElementById('tfDisableBtn').style.display = an ? 'inline-block' : 'none';
+      document.getElementById('tfDisableBtn').disabled = !!data.pflicht;
+      document.getElementById('tfDisableBtn').title = data.pflicht
+        ? 'Zwei-Faktor ist für alle verpflichtend - ein Admin muss die Pflicht zuerst aufheben'
+        : '';
+      document.getElementById('tfSetupBox').style.display = 'none';
+
+      if (!an && data.pflicht) {
+        hint.innerHTML = '<b style="color:var(--red)">Pflicht.</b> Ohne Einrichtung '
+          + 'kommst du bei der nächsten Anmeldung nicht mehr hinein.';
+      } else if (!an) {
+        hint.textContent = 'Nicht eingerichtet. Empfohlen: ein zweiter Faktor schützt '
+          + 'auch dann, wenn das Passwort bekannt wird.';
+      } else {
+        const rest = data.backupCodesUebrig ?? 0;
+        hint.innerHTML = 'Eingerichtet. Backup-Codes übrig: <b>' + rest + '</b>'
+          + (rest === 0 ? ' — <b style="color:var(--red)">keine mehr, erzeuge neue</b>' : '')
+          + (rest > 0 && rest <= 2 ? ' — bald aufgebraucht' : '');
+      }
+    }
+
+    // Zeichnet die otpauth-URI als QR in #tfQr (Konto-Tab).
+    // Warum hier und nicht vom Server: das Secret bleibt im Browser, es geht
+    // an keinen QR-Dienst und steht in keiner Bild-URL.
+    async function zeichneTfQr(uri) {
+      const box = document.getElementById('tfQr');
+      if (!box) return;
+      try {
+        const { default: qrcode } = await import('/qrcode.mjs');
+        const qr = qrcode(0, 'M');
+        qr.addData(uri);
+        qr.make();
+        box.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
+      } catch {
+        // Ohne Bild bleibt der Textschluessel darunter als Weg bestehen.
+        box.innerHTML = '';
+      }
+    }
+
+    document.getElementById('tfEnableBtn')?.addEventListener('click', async () => {
+      const msg = document.getElementById('tfMsg');
+      const { status, data } = await api('/api/auth/2fa/setup', { method: 'POST' });
+      if (status !== 200) {
+        msg.textContent = data?.error ?? 'Einrichtung konnte nicht gestartet werden.';
+        msg.className = 'msg err';
+        return;
+      }
+      msg.textContent = '';
+      msg.className = 'msg';
+      document.getElementById('tfSecret').textContent = data.secret;
+      document.getElementById('tfUri').href = data.uri;
+      zeichneTfQr(data.uri);
+      document.getElementById('tfSetupBox').style.display = 'block';
+      document.getElementById('tfSetupCode').focus();
+    });
+
+    document.getElementById('tfConfirmBtn')?.addEventListener('click', async () => {
+      const msg = document.getElementById('tfMsg');
+      const code = document.getElementById('tfSetupCode').value.trim();
+      if (!code) { msg.textContent = 'Bitte den Code aus der App eingeben.'; msg.className = 'msg err'; return; }
+      const btn = document.getElementById('tfConfirmBtn');
+      btn.disabled = true;
+      const { status, data } = await api('/api/auth/2fa/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      });
+      btn.disabled = false;
+      if (status !== 200) {
+        msg.textContent = data?.error ?? 'Code stimmt nicht.';
+        msg.className = 'msg err';
+        return;
+      }
+      document.getElementById('tfSetupBox').style.display = 'none';
+      document.getElementById('tfSetupCode').value = '';
+      // Die Codes gibt es nur in DIESER Antwort. Wir zeigen sie, statt still
+      // weiterzulaufen - wer sie verpasst, muss sie neu erzeugen.
+      zeigeCodes(data.backupCodes ?? []);
+      loadZweiFaktor();
+      toast('Zwei-Faktor ist eingerichtet');
+    });
+
+    document.getElementById('tfCodesBtn')?.addEventListener('click', async () => {
+      const code = prompt('Zur Sicherheit: aktueller Code aus der App\n(oder ein Backup-Code)');
+      if (!code) return;
+      const { status, data } = await api('/api/auth/2fa/backup-codes', {
+        method: 'POST',
+        body: JSON.stringify({ code: code.trim() }),
+      });
+      if (status !== 200) {
+        alert(data?.error ?? 'Codes konnten nicht erzeugt werden.');
+        return;
+      }
+      zeigeCodes(data.backupCodes ?? []);
+      loadZweiFaktor();
+    });
+
+    document.getElementById('tfDisableBtn')?.addEventListener('click', async () => {
+      if (tfState.pflicht) return;   // Knopf ist gesperrt; doppelte Sicherung
+      const code = prompt('Zum Abschalten: aktueller Code aus der App\n(oder ein Backup-Code)');
+      if (!code) return;
+      if (!confirm('Zwei-Faktor wirklich abschalten? Der Schutz entfällt sofort und\nalle Backup-Codes werden ungültig.')) return;
+      const { status, data } = await api('/api/auth/2fa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ code: code.trim() }),
+      });
+      if (status !== 200) {
+        alert(data?.error ?? 'Abschalten fehlgeschlagen.');
+        return;
+      }
+      document.getElementById('tfCodesBox').style.display = 'none';
+      loadZweiFaktor();
+    });
+
+    function zeigeCodes(codes) {
+      const box = document.getElementById('tfCodesBox');
+      if (!box) return;
+      document.getElementById('tfCodesList').textContent = codes.join('\n');
+      box.style.display = codes.length ? 'block' : 'none';
     }
 
     // Tabs je nach Rang freischalten und Profil-Daten setzen (nach /auth/me).

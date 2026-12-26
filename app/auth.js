@@ -383,6 +383,15 @@ export function destroySession(token) {
   if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
 }
 
+// Alle Sessions eines Nutzers beenden. Fuer sicherheitsrelevante Eingriffe
+// (Passwort-Reset, 2FA-Reset): ohne diesen Schritt bliebe eine bereits
+// bestehende - moeglicherweise gestohlene - Session gueltig, und der Eingriff
+// waere nur auf dem Papier wirksam.
+export function destroyAllSessions(userId) {
+  const info = db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+  return info.changes;
+}
+
 export function listUsers() {
   return db.prepare('SELECT id, username, role, created_at, email FROM users ORDER BY id').all();
 }
@@ -410,6 +419,15 @@ export function getRole(id) {
 
 const TOKEN_TTL_RESET_MS  = 60 * 60 * 1000;   // 60 Minuten
 const TOKEN_TTL_INVITE_MS = 60 * 60 * 1000;   // 60 Minuten
+// 2FA-Zwischenschritte (2026-12-24). Bewusst KURZ: zwischen Passwort und Code
+// liegen Sekunden, nicht Stunden. Ein langlebiger Challenge-Token waere ein
+// halber Login, den man in Ruhe zu Ende raten kann.
+const TOKEN_TTL_TOTP_MS   = 5 * 60 * 1000;    // 5 Minuten
+const TOKEN_TTL_SETUP_MS  = 15 * 60 * 1000;   // 15 Minuten (QR scannen dauert)
+// Notfall-Code per E-Mail (2026-12-25): EINE Anmeldung, danach ist er weg.
+// Kurz wie der Zwischenschritt, nicht wie ein Reset-Link - er ersetzt den
+// zweiten Faktor einmalig, mehr nicht.
+const TOKEN_TTL_2FA_MAIL_MS = 15 * 60 * 1000; // 15 Minuten
 
 function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -417,16 +435,44 @@ function hashToken(token) {
 
 // Erzeugt einen Einmal-Token fuer einen Zweck ('reset' | 'invite') und gibt
 // den KLARTEXT-Token zurueck (nur dieser Moment - danach nur noch der Hash).
+// Zwecke und ihre Lebensdauer. Eine Tabelle statt einer if-Kette: die
+// 2FA-Zwischenschritte sind 2026-12-24 dazugekommen, der naechste kommt
+// bestimmt - und ein Tippfehler im Zweck soll sofort auffallen, nicht erst
+// beim Einloesen.
+const TOKEN_TTL = {
+  reset: TOKEN_TTL_RESET_MS,
+  invite: TOKEN_TTL_INVITE_MS,
+  'totp-challenge': TOKEN_TTL_TOTP_MS,
+  'totp-setup': TOKEN_TTL_SETUP_MS,
+  'totp-mail': TOKEN_TTL_2FA_MAIL_MS,
+};
+
 export function createAuthToken(userId, purpose) {
-  if (purpose !== 'reset' && purpose !== 'invite') throw new Error(`Unbekannter Zweck: ${purpose}`);
+  if (!Object.prototype.hasOwnProperty.call(TOKEN_TTL, purpose)) {
+    throw new Error(`Unbekannter Zweck: ${purpose}`);
+  }
   const token = crypto.randomBytes(32).toString('base64url');
   const now = Date.now();
-  const ttl = purpose === 'invite' ? TOKEN_TTL_INVITE_MS : TOKEN_TTL_RESET_MS;
+  const ttl = TOKEN_TTL[purpose];
   // Alte, noch offene Token desselben Zwecks entwerten (nur einer gueltig).
   db.prepare('DELETE FROM auth_tokens WHERE user_id = ? AND purpose = ?').run(userId, purpose);
   db.prepare(`INSERT INTO auth_tokens (token_hash, user_id, purpose, created_at, expires_at)
               VALUES (?, ?, ?, ?, ?)`).run(hashToken(token), userId, purpose, now, now + ttl);
   return { token, expiresMinutes: Math.round(ttl / 60000) };
+}
+
+// Liest einen Token, OHNE ihn zu verbrauchen. Fuer Schritte, die nur etwas
+// anzeigen (z. B. das TOTP-Secret waehrend der Einrichtung) und danach noch
+// einen Bestaetigungsschritt brauchen. Wer die Aktion ausfuehrt, nimmt
+// consumeAuthToken - peekAuthToken ist ausdruecklich die Ausnahme.
+export function peekAuthToken(token, purpose) {
+  if (!token || typeof token !== 'string') return null;
+  const row = db.prepare('SELECT * FROM auth_tokens WHERE token_hash = ?').get(hashToken(token));
+  if (!row) return null;
+  if (row.purpose !== purpose) return null;
+  if (row.used_at) return null;
+  if (row.expires_at < Date.now()) return null;
+  return { userId: row.user_id, purpose: row.purpose };
 }
 
 // Loest einen Token ein. Rueckgabe: { userId, purpose } oder null.

@@ -1,6 +1,16 @@
 // Game-Armory - Login-Seite
 // Ausgelagert aus login.html (2026-10-23), damit die CSP
 // script-src 'self' ohne 'unsafe-inline' auskommt. Inhalt 1:1 uebernommen.
+//
+// Klassisches Skript (kein type="module"). Der QR-Generator wird erst im
+// Klick-Handler dynamisch nachgeladen (import()). Grund (2026-12-26): als
+// Modul blieb die Login-Seite stehen - der zweite 2FA-Schritt erschien, aber
+// der Code kam nie beim Server an. Ein Modul erklaert das nicht zwingend,
+// ein statischer Import schon gar nicht; das Risiko ist den QR nicht wert.
+// import() ist in klassischen Skripten erlaubt und wirft erst beim Klick.
+//
+// Der QR-Code wird HIER im Browser aus der otpauth-URI gebaut, nicht vom
+// Server als Bild geliefert. Das 2FA-Secret geht an keinen QR-Dienst.
 
     const msgEl = document.getElementById('msg');
     const noteEl = document.getElementById('note');
@@ -9,6 +19,29 @@
     let setupMode = false;
 
     function setMsg(text, cls = '') { msgEl.textContent = text; msgEl.className = 'msg ' + cls; }
+
+    // Zeichnet die otpauth-URI als SVG in #setupQr.
+    //
+    // correction 'M' statt 'H': auf 200 px ist M eindeutig scanbar und erzeugt
+    // weniger Module - H macht den Code dichter und damit fuer Handy-Kameras
+    // in Bewegung schlechter lesbar. Stufe 0 = Automatik, keine feste
+    // Modulzahl.
+    async function zeichneQr(uri) {
+      const box = document.getElementById('setupQr');
+      if (!box) return;
+      try {
+        const { default: qrcode } = await import('/qrcode.mjs');
+        const qr = qrcode(0, 'M');
+        qr.addData(uri);
+        qr.make();
+        box.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
+      } catch {
+        // Kein QR (fehlende Bibliothek oder ungueltige URI): der
+        // Textschluessel darunter bleibt als Weg bestehen - lieber ohne Bild
+        // als mit falschem Bild.
+        box.innerHTML = '';
+      }
+    }
 
     async function api(path, opts) {
       const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
@@ -80,11 +113,172 @@
       });
       submitBtn.disabled = false;
 
-      if (status === 200 || status === 201) {
+      // REIHENFOLGE IST ENTSCHEIDEND (Fehler 2026-12-26):
+      // Der Server antwortet auf einen 2FA-Login mit HTTP 200 und
+      // { ok:false, needTotp:true, challenge }. Die Zweige fuer den zweiten
+      // Schritt standen HINTER dem Erfolgscheck -> jeder 2FA-Login landete in
+      // "Weiterleitung nach /app", dort fehlte das Cookie, und der Server
+      // schickte zurueck auf /login. Das war die Loginschleife. Deshalb:
+      // erst die Sonderfaelle, dann der Erfolg. `ok:true` allein heisst
+      // "fertig angemeldet" - genau das pruefen wir.
+      if (data?.needTotp) {
+        // Zweiter Schritt: das Passwort allein gibt keine Session. Der
+        // challenge-Token liegt nur im Speicher dieser Seite, nicht im Cookie.
+        // mailNotfall/mailAn kommen nur vom Server, wenn der Weg wirklich geht.
+        zeigeTotpSchritt(data.challenge, data.mailNotfall ? { an: data.mailAn } : null);
+      } else if (data?.needTotpSetup) {
+        starteEinrichtung(data.challenge);
+      } else if ((status === 200 || status === 201) && data?.ok) {
         setMsg('Eingeloggt! Weiterleitung…', 'ok');
         location.href = '/app';
       } else {
         setMsg(data?.error ?? 'Fehler beim Login.', 'err');
+      }
+    });
+
+// --- Zweiter Faktor (2026-12-24) ---------------------------------------------
+
+let challengeToken = null;
+
+    function zeigeTotpSchritt(challenge, mailWeg) {
+      challengeToken = challenge;
+      document.getElementById('form').classList.add('hidden');
+      document.getElementById('forgotWrap')?.classList.add('hidden');
+      document.getElementById('totpForm').classList.remove('hidden');
+      // Mail-Weg nur anbieten, wenn der Server ihn ausdruecklich anbietet
+      // (mailNotfall + maskierte Adresse). Sonst bleibt der Block versteckt -
+      // ein sichtbarer Knopf, der 409 liefert, frustriert nur.
+      if (mailWeg && mailWeg.an) {
+        document.getElementById('mailNotfallWrap').classList.remove('hidden');
+        document.getElementById('mailNotfallHinweis').textContent =
+          `Du hast kein Geraet zur Hand? Wir schicken einen Code an ${mailWeg.an}. ` +
+          'Nach der Anmeldung richtest du die Zwei-Faktor-Anmeldung neu ein.';
+      }
+      document.getElementById('totpCode').focus();
+      setMsg('Passwort stimmt. Jetzt der Code aus der App.', 'ok');
+    }
+
+    document.getElementById('totpForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const code = document.getElementById('totpCode').value.trim();
+      const m = document.getElementById('totpMsg');
+      if (!code) { m.textContent = 'Bitte den Code eingeben.'; m.className = 'msg err'; return; }
+      const btn = document.getElementById('totpBtn');
+      btn.disabled = true;
+      m.textContent = '…'; m.className = 'msg';
+      // Hier gehen AUCH Backup-Codes: derselbe Endpunkt, das Backend
+      // unterscheidet 6 Ziffern und XXXXX-XXXX selbst.
+      const { status, data } = await api('/api/auth/login/totp', {
+        method: 'POST',
+        body: JSON.stringify({ challenge: challengeToken, code }),
+      });
+      btn.disabled = false;
+      if (status === 200) {
+        m.textContent = 'Angemeldet! Weiterleitung…'; m.className = 'msg ok';
+        location.href = '/app';
+        return;
+      }
+      // Der challenge-Token ist nach einem Fehlversuch verbraucht (Einmal-
+      // Verwendung). Wer weiter probiert, muss neu anmelden - das sagen wir,
+      // statt ihn gegen eine Wand laufen zu lassen.
+      m.textContent = data?.error ?? 'Code falsch.';
+      m.className = 'msg err';
+      if (/abgelaufen|verbraucht/i.test(data?.error ?? '')) {
+        setTimeout(() => location.reload(), 1800);
+      }
+    });
+
+    document.getElementById('mailNotfallBtn').addEventListener('click', async () => {
+      const m = document.getElementById('mailNotfallMsg');
+      const btn = document.getElementById('mailNotfallBtn');
+      btn.disabled = true;
+      m.textContent = 'Wird verschickt…'; m.className = 'msg';
+      const { status, data } = await api('/api/auth/login/totp/notfall', {
+        method: 'POST',
+        body: JSON.stringify({ challenge: challengeToken }),
+      });
+      if (status === 200) {
+        m.textContent = `Code unterwegs an ${data.an}. Er gilt ${data.expiresMinutes} Minuten - ` +
+          'gib ihn oben im Feld ein.';
+        m.className = 'msg ok';
+        // Der Server gibt einen NEUEN challenge zurueck: der alte ist mit dem
+        // Versand verbraucht. Ohne diesen Tausch liefe der Code beim Einloesen
+        // gegen "Anmeldung abgelaufen".
+        if (data.challenge) challengeToken = data.challenge;
+        btn.disabled = true;
+        btn.textContent = 'Code verschickt';
+        return;
+      }
+      btn.disabled = false;
+      m.textContent = data?.error ?? 'Code konnte nicht verschickt werden.';
+      m.className = 'msg err';
+    });
+
+    async function starteEinrichtung(challenge) {
+      challengeToken = challenge;
+      document.getElementById('form').classList.add('hidden');
+      document.getElementById('forgotWrap')?.classList.add('hidden');
+      const box = document.getElementById('setupBox');
+      box.classList.remove('hidden');
+      const m = document.getElementById('setupMsg');
+      m.textContent = '…'; m.className = 'msg';
+      const { status, data } = await api('/api/auth/login/totp/vorbereiten', {
+        method: 'POST',
+        body: JSON.stringify({ challenge }),
+      });
+      if (status !== 200) {
+        m.textContent = data?.error ?? 'Einrichtung konnte nicht gestartet werden.';
+        m.className = 'msg err';
+        return;
+      }
+      m.textContent = '';
+      document.getElementById('setupSecret').textContent = data.secret;
+      const uri = document.getElementById('setupUri');
+      // otpauth:// ist ein App-Link, keine Web-Adresse. Die Zuweisung ueber
+      // href ist unbedenklich: das Schema loest die App aus, keinen Aufruf
+      // unserer Seite.
+      uri.href = data.uri;
+      zeichneQr(data.uri);
+      document.getElementById('setupCode').focus();
+    }
+
+    document.getElementById('setupBtn').addEventListener('click', async () => {
+      const code = document.getElementById('setupCode').value.trim();
+      const m = document.getElementById('setupMsg');
+      if (!code) { m.textContent = 'Bitte den Code aus der App eingeben.'; m.className = 'msg err'; return; }
+      const btn = document.getElementById('setupBtn');
+      btn.disabled = true;
+      m.textContent = '…'; m.className = 'msg';
+      const { status, data } = await api('/api/auth/login/totp/setup', {
+        method: 'POST',
+        body: JSON.stringify({ challenge: challengeToken, code }),
+      });
+      btn.disabled = false;
+      if (status !== 200) {
+        m.textContent = data?.error ?? 'Code stimmt nicht - Uhrzeit auf dem Gerät prüfen?';
+        m.className = 'msg err';
+        btn.disabled = false;
+        return;
+      }
+      // Die Backup-Codes stehen NUR in dieser Antwort. Wir zeigen sie an und
+      // leiten NICHT sofort weiter - wer sie verpasst, hat sie verpasst.
+      m.textContent = 'Eingerichtet. Du bist angemeldet.';
+      m.className = 'msg ok';
+      const codes = data.backupCodes ?? [];
+      if (codes.length) {
+        document.getElementById('setupCodesList').textContent = codes.join('\n');
+        document.getElementById('setupCodes').classList.remove('hidden');
+        document.getElementById('setupBtn').classList.add('hidden');
+        document.getElementById('setupCode').disabled = true;
+        const weiter = document.createElement('button');
+        weiter.type = 'button';
+        weiter.className = 'primary';
+        weiter.textContent = 'Ich habe die Codes gesichert - weiter';
+        weiter.style.marginTop = '10px';
+        weiter.addEventListener('click', () => { location.href = '/app'; });
+        document.getElementById('setupCodes').appendChild(weiter);
+      } else {
+        location.href = '/app';
       }
     });
 

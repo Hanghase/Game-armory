@@ -63,6 +63,33 @@
     .forgot a { color: var(--muted); font-size: 12px; text-decoration: none; cursor: pointer; }
     .forgot a:hover { color: var(--accent); }
     .forgot.hidden { display: none; }
+
+    /* 2FA (2026-12-24) */
+    .hidden { display: none !important; }
+    #totpForm, #setupBox { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px; }
+    .hint { font-size: 12px; color: var(--muted); line-height: 1.5; margin: 6px 0; }
+    .setup-secret {
+      display: block; margin: 8px 0; padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 15px; letter-spacing: 1px; word-break: break-all;
+      background: var(--sunken); border: 1px solid var(--border); border-radius: 6px;
+      user-select: all;
+    }
+    .backup-codes {
+      margin-top: 8px; padding: 12px; font-size: 14px; line-height: 1.8;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--sunken); border: 1px solid var(--border); border-radius: 6px;
+      user-select: all; column-count: 2;
+    }
+    #setupUri { display: inline-block; margin-bottom: 8px; font-size: 13px; }
+    /* Der QR-Code muss auch auf einem dunklen Hintergrund scannbar bleiben:
+       echte Kameras brauchen hell-dunkel-Kontrast, nicht Theme-Farben. */
+    #setupQr:empty { display: none; }
+    #setupQr {
+      display: inline-block; margin: 4px 0 10px; padding: 10px;
+      background: #fff; border-radius: 6px; line-height: 0;
+    }
+    #setupQr svg { display: block; width: 200px; height: 200px; }
   </style>
 </head>
 <body>
@@ -88,6 +115,52 @@
       <button type="submit" id="submitBtn">Einloggen</button>
       <div class="msg" id="msg"></div>
     </form>
+
+    <!-- Zweiter Schritt (2FA). Steht ausserhalb des Formulars, weil der
+         Submit-Handler sonst beim Enter im Code-Feld erneut Benutzername und
+         Passwort schicken wuerde. -->
+    <form id="totpForm" class="hidden">
+      <label for="totpCode" id="totpLabel">Code aus der Authenticator-App</label>
+      <input id="totpCode" inputmode="numeric" autocomplete="one-time-code"
+             placeholder="123456 oder ABCDE-FGHIJ" />
+      <button type="submit" id="totpBtn">Bestätigen</button>
+      <div class="msg" id="totpMsg"></div>
+      <!-- Notfall-Weg: nur sichtbar, wenn das Backend ihn anbietet (Superuser
+           MIT hinterlegter Adresse UND eingerichtetem Mail-Versand). Ein Knopf,
+           der ins Leere greift, waere schlimmer als kein Knopf - deshalb
+           entscheidet der Server, nicht die Seite. -->
+      <div id="mailNotfallWrap" class="hidden">
+        <p class="hint" id="mailNotfallHinweis"></p>
+        <button type="button" id="mailNotfallBtn">Code per E-Mail schicken</button>
+        <div class="msg" id="mailNotfallMsg"></div>
+      </div>
+    </form>
+
+    <!-- Einrichtung, wenn 2FA fuer alle verpflichtend ist und das Konto noch
+         kein Secret hat. Das Secret wird EINMAL angezeigt - ohne Bestaetigung
+         gibt es keine Session. -->
+    <div id="setupBox" class="hidden">
+      <p class="hint">Zwei-Faktor-Anmeldung ist für alle Konten verpflichtend.
+        Richte sie jetzt ein.</p>
+      <p class="hint">Scanne den Code mit deiner Authenticator-App.</p>
+      <!-- Das Bild wird lokal im Browser erzeugt (public/qrcode.mjs). Das
+           Secret geht dabei nirgendwo hin - weder an einen QR-Dienst noch an
+           den Server zurueck. -->
+      <div id="setupQr" class="setup-qr" role="img" aria-label="QR-Code für die Authenticator-App"></div>
+      <p class="hint">Kein Scanner zur Hand? Dann den Schlüssel eintippen
+        (oder den Link auf dem Telefon öffnen):</p>
+      <code id="setupSecret" class="setup-secret"></code>
+      <a id="setupUri" href="#">In der App öffnen</a>
+      <label for="setupCode">Code aus der App</label>
+      <input id="setupCode" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" />
+      <button id="setupBtn" type="button">Einrichten und anmelden</button>
+      <div class="msg" id="setupMsg"></div>
+      <div id="setupCodes" class="hidden">
+        <p class="hint"><b>Wichtig:</b> Das sind deine Backup-Codes. Sie werden
+          nur jetzt angezeigt. Bewahre sie getrennt vom Passwort auf.</p>
+        <pre id="setupCodesList" class="backup-codes"></pre>
+      </div>
+    </div>
 
     <div class="note" id="note"></div>
   </div>

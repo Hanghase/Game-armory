@@ -67,6 +67,30 @@
       letter-spacing: .06em; }
     .profile-box .v { font-size: 16px; }
 
+    /* Zwei-Faktor (2026-12-24) */
+    /* QR-Rahmen: weisser Grund unabhaengig vom Theme - eine Kamera braucht
+       echten hell-dunkel-Kontrast, kein Panel-Grau. */
+    #tfQr:empty { display: none; }
+    #tfQr {
+      display: inline-block; margin: 4px 0 10px; padding: 10px;
+      background: #fff; border-radius: 6px; line-height: 0;
+    }
+    #tfQr svg { display: block; width: 200px; height: 200px; }
+    .tf-secret {
+      display: block; margin: 8px 0; padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 15px; letter-spacing: 1px; word-break: break-all;
+      background: var(--sunken); border: 1px solid var(--border); border-radius: 6px;
+      user-select: all;
+    }
+    .tf-codes {
+      margin-top: 8px; padding: 12px; font-size: 14px; line-height: 1.8;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--sunken); border: 1px solid var(--border); border-radius: 6px;
+      user-select: all; column-count: 2;
+    }
+    button.danger { border-color: var(--red); color: var(--red); }
+
     /* Arsenale: Liste mit Zustandspunkt (2026-11-09).
        Der Punkt traegt den Zustand farblich, der Text sagt dasselbe in Worten.
        Zwei Traeger, weil Farbe allein nicht barrierefrei ist. */
@@ -791,6 +815,36 @@
             <button type="button" class="ghost" data-theme-choice="dark">🌙 Dunkel</button>
             <button type="button" class="ghost" data-theme-choice="light">☀️ Hell</button>
           </div>
+        </div>
+
+        <!-- Zwei-Faktor-Anmeldung (2026-12-24). Der Zustand kommt aus
+             /auth/me (zweiFaktor); die Knoepfe holen ihn nach jeder Aktion
+             neu, statt ihn im Frontend zu raten. -->
+        <h4>Zwei-Faktor-Anmeldung</h4>
+        <div class="hint" id="tfHint">Wird geladen…</div>
+        <div id="tfActions" style="display:none;">
+          <button type="button" class="primary" id="tfEnableBtn" style="display:none;">Einrichten</button>
+          <button type="button" class="ghost" id="tfCodesBtn" style="display:none;">Neue Backup-Codes</button>
+          <button type="button" class="ghost danger" id="tfDisableBtn" style="display:none;">Abschalten</button>
+        </div>
+        <div id="tfSetupBox" style="display:none;">
+          <p class="hint">Scanne den Code mit deiner Authenticator-App.</p>
+          <!-- Wie auf der Login-Seite: das Bild entsteht im Browser aus der
+               otpauth-URI. Das Secret geht an keinen QR-Dienst. -->
+          <div id="tfQr" class="setup-qr" role="img" aria-label="QR-Code für die Authenticator-App"></div>
+          <p class="hint">Oder den Schlüssel eintragen:</p>
+          <code id="tfSecret" class="tf-secret"></code>
+          <a id="tfUri" href="#" class="hint">In der App öffnen</a>
+          <div class="inline">
+            <input id="tfSetupCode" inputmode="numeric" autocomplete="one-time-code" placeholder="Code aus der App" />
+            <button type="button" class="primary" id="tfConfirmBtn">Bestätigen</button>
+          </div>
+          <div class="msg" id="tfMsg"></div>
+        </div>
+        <div id="tfCodesBox" style="display:none;">
+          <p class="hint"><b>Einmalig sichtbar.</b> Bewahre die Codes getrennt vom
+            Passwort auf - jeder Code funktioniert genau einmal.</p>
+          <pre id="tfCodesList" class="tf-codes"></pre>
         </div>
       </div>
 

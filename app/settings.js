@@ -65,6 +65,11 @@ export const SETTING_KEYS = [
   // Gehoert in die Einstellung, nicht in den Code: eine IP verraet,
   // welche Maschine das Panel betreibt.
   'login_whitelist',
+  // Zwei-Faktor-Anmeldung (2026-12-24): '1' = fuer ALLE Nutzer verpflichtend,
+  // '0'/fehlt = freiwillig. Der Schalter liegt hier und nicht im Schema, weil
+  // eine Einstellung, die eine ganze Installation umstellt, ohne Migration
+  // aenderbar bleiben soll. Recht zum Setzen: auth.2fa.enforce.
+  'auth_2fa_required',
 ];
 
 // Numerische Settings mit Default und erlaubtem Bereich. Alles andere in
