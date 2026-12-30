@@ -52,10 +52,21 @@ ALLOWED_ACTIONS="check apply"
 # Das Backup-Verzeichnis ist PRO STACK. Vorher stand hier fest
 # /opt/nextcloud/backups - damit haette ein Immich-Update das Nextcloud-Backup
 # als "Rueckweg" akzeptiert, obwohl es fuer Immich nichts wert ist.
+# Felder: name|compose|dienst|repo|backup-art|backup-pfad|begleitdienste
+#
+# Feld 7 "begleitdienste" (2026-12-30): Dienste, die IHRE VERSION AUS DEM SELBEN
+# Platzhalter ziehen wie der Hauptdienst. Immich ist der Fall, an dem es
+# aufgefallen ist: immich-server bekam v4.0.1, immich-machine-learning blieb
+# auf v3.4.2, weil sein Tag aus ${IMMICH_VERSION} in der .env kam - der Helfer
+# hatte nur die eine image-Zeile umgeschrieben. Ergebnis: Server eine
+# Hauptversion voraus, ML-Server hinterher, Smart Search kann brechen.
+#
+# Deshalb: alle Dienste, die denselben Platzhalter benutzen, werden
+# mitgeschrieben UND mitgezogen. Mehrere durch Komma trennen.
 STACKS="
-nextcloud|/opt/nextcloud/docker-compose.yml|nc-app|nextcloud|nc-db|/opt/nextcloud/backups
-immich|/opt/immich/docker-compose.yml|immich-server|ghcr.io/immich-app/immich-server|pg-db|/opt/immich/backups
-vaultwarden|/opt/vault/docker-compose.yml|vaultwarden|vaultwarden/server|sqlite|/opt/vault/backups
+nextcloud|/opt/nextcloud/docker-compose.yml|nc-app|nextcloud|nc-db|/opt/nextcloud/backups|
+immich|/opt/immich/docker-compose.yml|immich-server|ghcr.io/immich-app/immich-server|pg-db|/opt/immich/backups|immich-machine-learning
+vaultwarden|/opt/vault/docker-compose.yml|vaultwarden|vaultwarden/server|sqlite|/opt/vault/backups|
 "
 
 # Wird pro Stack aus Spalte 6 ueberschrieben (siehe unten). Der Default bleibt
@@ -113,6 +124,8 @@ DIENST="$(stack_feld "$stack" 3)"
 REPO="$(stack_feld "$stack" 4)"
 BACKUP_ART="$(stack_feld "$stack" 5)"
 BACKUP_DIR="$(stack_feld "$stack" 6)"
+# Begleitdienste, die dieselbe Version tragen (Feld 7). Leer, wenn keine.
+BEGLEIT="$(stack_feld "$stack" 7 || true)"
 # Fehlt die Backup-Spalte (aelterer Eintrag), gilt das strenge Nextcloud-Verhalten.
 BACKUP_ART="${BACKUP_ART:-nc-db}"
 BACKUP_DIR="${BACKUP_DIR:-$BACKUP_ROOT}"
@@ -135,6 +148,34 @@ esac
 COMPOSE_FILE="$AUFGELOEST"
 
 compose() { docker compose -f "$COMPOSE_FILE" "$@"; }
+
+# --- Zeilenbereich eines Dienstes in der Compose ---------------------------
+# Ein Dienst beginnt mit   "  <name>:"   (genau zwei Leerzeichen) und reicht
+# bis zur naechsten Zeile dieser Form oder zum Dateiende.
+# Gebraucht fuer die Begleitdienste: dort stehen die image-Zeilen weiter
+# unten, und die Zeilennummer ist nicht im Voraus bekannt.
+dienst_zeile() {
+  awk -v gesucht="$1" '
+    $0 ~ /^[[:space:]]{2}[A-Za-z0-9_.-]+:[[:space:]]*$/ {
+      if (gefunden) exit
+      name = $0
+      gsub(/^[[:space:]]+/, "", name)
+      gsub(/:[[:space:]]*$/, "", name)
+      if (name == gesucht) { gefunden = 1; print NR; exit }
+    }
+  ' "$COMPOSE_FILE"
+}
+
+dienst_zeile_ende() {
+  # Der END-Block laeuft auch nach einem `exit` - dort muss die Ausgabe
+  # unterdrueckt werden, sonst kommt die Zeilennummer zweimal zurueck und
+  # `for ((i = von; i <= bis; i++))` bricht mit einem Syntaxfehler ab.
+  awk -v start="$1" '
+    NR > start && $0 ~ /^[[:space:]]{2}[A-Za-z0-9_.-]+:[[:space:]]*$/ { print NR - 1; fertig = 1; exit }
+    { letzte = NR }
+    END { if (!fertig) print letzte }
+  ' "$COMPOSE_FILE"
+}
 
 # --- Image-Zeile im Compose lesen und schreiben ----------------------------
 # Gesucht wird die `image:`-Zeile des eingetragenen Dienstes. Der Dienst steht
@@ -629,6 +670,70 @@ print(json.dumps({
     NEUES_IMAGE="$ALT_REPO:$TAG_NEU"
     sed -i "${IMAGE_LINE}s|^\([[:space:]]*image:[[:space:]]*\).*|\1$NEUES_IMAGE|" "$COMPOSE_FILE"
     echo "[3/5] Compose: $CURRENT_IMAGE -> $NEUES_IMAGE"
+
+    # 3b) Begleitdienste mit derselben Version (2026-12-30).
+    #     Ohne diesen Schritt updated Immich nur immich-server: der ML-Server
+    #     blieb auf der alten Hauptversion zurueck, weil sein Tag aus
+    #     ${IMMICH_VERSION} in der .env kam. Aufgefallen ist es erst beim
+    #     Nachschauen - im Update-Log stand "fertig".
+    #
+    #     Der Platzhalter wird NICHT durch einen festen Tag ersetzt: dann
+    #     waere die .env entkoppelt und der naechste Wechsel ginge an ihr
+    #     vorbei. Stattdessen wird die Variable in der .env mitgezogen -
+    #     genau das, was beim Update von Hand richtig ist.
+    if [[ -n "$BEGLEIT" ]]; then
+      local begl_liste begl_dienst begl_von begl_bis begl_nr begl_zeile begl_var
+      local envdatei begl_anzahl=0 begl_variablen=()
+      envdatei="$(dirname "$COMPOSE_FILE")/.env"
+      IFS=',' read -r -a begl_liste <<< "$BEGLEIT"
+      for begl_dienst in "${begl_liste[@]}"; do
+        [[ -z "$begl_dienst" ]] && continue
+        begl_von="$(dienst_zeile "$begl_dienst")"
+        if [[ -z "$begl_von" ]]; then
+          cp -p "$COMPOSE_FILE.bak-$stamp" "$COMPOSE_FILE"
+          echo "Begleitdienst $begl_dienst nicht in der Compose gefunden - zurueckgesetzt." >&2
+          exit 8
+        fi
+        begl_bis="$(dienst_zeile_ende "$begl_von")"
+        for ((begl_nr = begl_von; begl_nr <= begl_bis; begl_nr++)); do
+          begl_zeile="$(sed -n "${begl_nr}p" "$COMPOSE_FILE")"
+          [[ "$begl_zeile" =~ ^[[:space:]]*image:[[:space:]]* ]] || continue
+
+          if [[ "$begl_zeile" == *'${'* ]]; then
+            # Form: image: ...:${VAR} oder ${VAR:-default}
+            begl_var="$(printf '%s' "$begl_zeile" | sed -nE 's/.*\$\{([A-Za-z_][A-Za-z0-9_]*).*/\1/p')"
+            [[ -z "$begl_var" ]] && continue
+            if [[ -f "$envdatei" ]] && grep -qE "^${begl_var}=" "$envdatei"; then
+              if ! grep -qE "^${begl_var}=${TAG_NEU//\//\\/}$" "$envdatei"; then
+                cp -p "$envdatei" "$envdatei.bak-$stamp"
+                sed -i "s|^${begl_var}=.*|${begl_var}=${TAG_NEU}|" "$envdatei"
+                echo "      $begl_dienst: .env ${begl_var} -> ${TAG_NEU}"
+                begl_variablen+=("$begl_var")
+                begl_anzahl=$((begl_anzahl + 1))
+              fi
+            else
+              cp -p "$COMPOSE_FILE.bak-$stamp" "$COMPOSE_FILE"
+              echo "$begl_dienst benutzt \${$begl_var}, aber $envdatei setzt sie nicht - zurueckgesetzt." >&2
+              exit 8
+            fi
+          elif [[ "$begl_zeile" == *"${ALT_REPO}:"* ]]; then
+            # Form: image: <repo>:<tag> - Tag direkt ersetzen.
+            sed -i -E "${begl_nr}s|^(.*image:[[:space:]]*)${ALT_REPO//\//\\/}:[^[:space:]]*[[:space:]]*$|\1${ALT_REPO}:${TAG_NEU}|" "$COMPOSE_FILE"
+            echo "      $begl_dienst: Zeile $begl_nr -> ${ALT_REPO}:${TAG_NEU}"
+            begl_anzahl=$((begl_anzahl + 1))
+          fi
+        done
+      done
+      if (( begl_anzahl == 0 )); then
+        cp -p "$COMPOSE_FILE.bak-$stamp" "$COMPOSE_FILE"
+        echo "Begleitdienste ${BEGLEIT}: keine Stelle mit derselben Version gefunden - zurueckgesetzt." >&2
+        exit 8
+      fi
+      echo "      Begleitdienste: ${BEGLEIT} -> ${TAG_NEU} (${begl_anzahl} Stelle(n))"
+      if (( ${#begl_variablen[@]} > 0 )); then
+        echo "      .env gesichert als $envdatei.bak-$stamp"
+      fi
+    fi
     if ! grep -qE "^[[:space:]]*image:[[:space:]]*${NEUES_IMAGE//\//\\/}[[:space:]]*$" "$COMPOSE_FILE"; then
       cp -p "$COMPOSE_FILE.bak-$stamp" "$COMPOSE_FILE"
       echo "Compose-Aenderung nicht angekommen - zurueckgesetzt, nichts passiert." >&2
