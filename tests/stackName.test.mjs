@@ -286,3 +286,53 @@ test('der apply-Zweig setzt ALT_REPO vor der ersten Verwendung', () => {
     'ALT_REPO wird VOR der Zuweisung benutzt - unter "set -u" ein Abbruch',
   );
 });
+
+test('ein fehlgeschlagener Pull schickt den docker-Fehlertext mit', () => {
+  // Fehler vom 2026-12-30: Felix sah im Panel nur
+  //   "Pull fehlgeschlagen - Compose zurueckgesetzt, Container unveraendert."
+  // Die Ursache stand nirgends - der Helfer schickte die Ausgabe von
+  // `compose pull` durch eine Pipe, die nur im Terminal des Panels landete.
+  //
+  // Geprueft wird die KLASSE: bei jedem fehlgeschlagenen docker-Aufruf
+  // (pull und up) muss die Ausgabe in der Fehlermeldung erscheinen.
+  const text = fs.readFileSync(SKRIPTE['armory-docker-update'], 'utf8');
+
+  for (const befehl of ['pull', 'up -d']) {
+    const zeile = text.split('\n').find((z) => z.includes(`compose ${befehl}`) && z.includes('if !'));
+    assert.ok(zeile, `kein "if ! compose ${befehl} ..." gefunden`);
+
+    // Die Ausgabe muss in eine Datei gehen - dann ist sie danach lesbar.
+    assert.match(
+      zeile, />(| )"?\$\w*[Ll]og"?/,
+      `compose ${befehl}: Ausgabe geht nicht in eine Datei - der Fehlertext ist im Panel nicht sichtbar`,
+    );
+    assert.doesNotMatch(
+      zeile, /\| sed/,
+      `compose ${befehl}: Ausgabe laeuft durch eine Pipe - der Fehlertext erreicht die Meldung nicht`,
+    );
+  }
+});
+
+test('der Fehlertext wird bei Abbruch wirklich ausgegeben', () => {
+  const text = fs.readFileSync(SKRIPTE['armory-docker-update'], 'utf8');
+  // Nach der Meldung muss ein sed auf die Logdatei folgen - sonst ist das
+  // Protokoll geschrieben, aber niemand liest es.
+  const meldungen = [
+    'Pull fehlgeschlagen - Compose zurueckgesetzt',
+    'Container-Erstellung fehlgeschlagen.',
+  ];
+  for (const meldung of meldungen) {
+    const pos = text.indexOf(meldung);
+    assert.ok(pos > 0, `Meldung nicht gefunden: ${meldung}`);
+    // Nur bis zum `exit 8` schauen. Mit einem festen Fenster (700 Zeichen)
+    // fand der Test das `sed` aus dem ERFOLGSFALL weiter unten und blieb
+    // gruen, obwohl der Abbruch-Zweig das Protokoll nie ausgab.
+    const ende = text.indexOf('exit 8', pos);
+    assert.ok(ende > pos, `${meldung}: kein exit 8 danach gefunden`);
+    const umfeld = text.slice(pos, ende);
+    assert.match(
+      umfeld, /sed 's\/\^\/      \/' "\$\w*[Ll]og"/,
+      `${meldung}: der Mitschnitt wird nicht ausgegeben - Felix sieht die Ursache nicht`,
+    );
+  }
+});

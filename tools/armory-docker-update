@@ -637,22 +637,43 @@ print(json.dumps({
 
     # 4) Image ziehen. Erst NACH dem Sichern, damit ein fehlgeschlagener
     #    Pull die laufende Instanz nicht beruehrt.
-    if ! compose pull "$DIENST" 2>&1 | sed 's/^/      /'; then
+    # Die Ausgabe wird IN EINE DATEI geschrieben, nicht durch eine Pipe
+    # geschickt. Grund (2026-12-30): mit `compose pull ... | sed` greift
+    # `pipefail` zwar, aber der Fehlertext landet nur im Terminal des
+    # Panels - Felix sieht im Browser die Zusammenfassung ohne Ursache.
+    # Ein fehlgeschlagener Pull ist der teuerste Fall zum Raten.
+    pull_log="$(mktemp)"
+    if ! compose pull "$DIENST" >"$pull_log" 2>&1; then
       cp -p "$COMPOSE_FILE.bak-$stamp" "$COMPOSE_FILE"
       echo "Pull fehlgeschlagen - Compose zurueckgesetzt, Container unveraendert." >&2
+      echo "" >&2
+      echo "Ausgabe von 'docker compose pull $DIENST':" >&2
+      sed 's/^/      /' "$pull_log" | tail -25 >&2
+      rm -f "$pull_log"
       exit 8
     fi
+    sed 's/^/      /' "$pull_log"
+    rm -f "$pull_log"
     echo "[4/5] Image gezogen"
 
     # 5) Container neu erstellen. --no-deps: nc-db und nc-redis bleiben
     #    unberuehrt und laufen weiter - ein mitgezogener DB-Container waere
     #    ein zweites Risiko ohne Nutzen.
     echo "[5/5] Container neu erstellen..."
-    if ! compose up -d --no-deps "$DIENST" 2>&1 | sed 's/^/      /'; then
+    # Gleiche Ueberlegung wie beim Pull: Ausgabe in eine Datei, damit der
+    # Fehlertext in der Panel-Meldung ankommt.
+    up_log="$(mktemp)"
+    if ! compose up -d --no-deps "$DIENST" >"$up_log" 2>&1; then
       echo "Container-Erstellung fehlgeschlagen. Compose liegt als $COMPOSE_FILE.bak-$stamp" >&2
       echo "Rueckweg: cp $COMPOSE_FILE.bak-$stamp $COMPOSE_FILE && docker compose -f $COMPOSE_FILE up -d --no-deps $DIENST" >&2
+      echo "" >&2
+      echo "Ausgabe von 'docker compose up -d --no-deps $DIENST':" >&2
+      sed 's/^/      /' "$up_log" | tail -25 >&2
+      rm -f "$up_log"
       exit 8
     fi
+    sed 's/^/      /' "$up_log"
+    rm -f "$up_log"
 
     # Alte Compose-Sicherungen aufraeumen (aelter als KEEP_SECONDS).
     find "$(dirname "$COMPOSE_FILE")" -maxdepth 1 -name "$(basename "$COMPOSE_FILE").bak-*" \
