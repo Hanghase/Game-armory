@@ -41,10 +41,25 @@ ALLOWED_ACTIONS="check apply"
 # Ein Stack mit vier Diensten (Nextcloud) hat genau einen Dienst, der ein
 # Versions-Image faehrt und ein Update braucht - die anderen sind gepinnt
 # (mariadb:11.8, redis:8-alpine) oder `latest` (onlyoffice).
+# Format: <name>|<compose-datei>|<dienst>|<image-repo>|<backup-art>|<backup-dir>
+#
+# Backup-Art entscheidet, WELCHE Sicherung vor einem Update verlangt wird:
+#   nc-db    - Nextcloud: MariaDB-Dump, strenger (existiert + hoechstens 14 Tage alt)
+#   pg-db    - Postgres-Stack (Immich): pg_dump des Containers
+#   sqlite   - SQLite-Datei (Vaultwarden): Kopie der DB, WAL-bewusst
+#   none     - kein DB-Rueckweg noetig (nur fuer zustandslose Stacks)
+#
+# Das Backup-Verzeichnis ist PRO STACK. Vorher stand hier fest
+# /opt/nextcloud/backups - damit haette ein Immich-Update das Nextcloud-Backup
+# als "Rueckweg" akzeptiert, obwohl es fuer Immich nichts wert ist.
 STACKS="
-nextcloud|/opt/nextcloud/docker-compose.yml|nc-app|nextcloud
+nextcloud|/opt/nextcloud/docker-compose.yml|nc-app|nextcloud|nc-db|/opt/nextcloud/backups
+immich|/opt/immich/docker-compose.yml|immich-server|ghcr.io/immich-app/immich-server|pg-db|/opt/immich/backups
+vaultwarden|/opt/vault/docker-compose.yml|vaultwarden|vaultwarden/server|sqlite|/opt/vault/backups
 "
 
+# Wird pro Stack aus Spalte 6 ueberschrieben (siehe unten). Der Default bleibt
+# Nextcloud, damit ein Aufruf ohne die neuen Felder nicht ins Leere greift.
 BACKUP_ROOT="/opt/nextcloud/backups"
 ALLOWED_ROOT="/opt"
 # Wie lange die alte Compose-Datei aufgehoben wird (Sekunden). 90 Tage.
@@ -96,6 +111,12 @@ pruefe_stack "$stack"
 COMPOSE_FILE="$(stack_feld "$stack" 2)"
 DIENST="$(stack_feld "$stack" 3)"
 REPO="$(stack_feld "$stack" 4)"
+BACKUP_ART="$(stack_feld "$stack" 5)"
+BACKUP_DIR="$(stack_feld "$stack" 6)"
+# Fehlt die Backup-Spalte (aelterer Eintrag), gilt das strenge Nextcloud-Verhalten.
+BACKUP_ART="${BACKUP_ART:-nc-db}"
+BACKUP_DIR="${BACKUP_DIR:-$BACKUP_ROOT}"
+BACKUP_ROOT="$BACKUP_DIR"
 if [[ -z "$DIENST" || -z "$REPO" ]]; then
   echo "Stack $stack ist unvollstaendig eingetragen" >&2
   exit 3
@@ -150,8 +171,49 @@ lese_image() {
   local rel="${m%%:*}"
   IMAGE_LINE=$((zeilen_nr + rel))
   CURRENT_IMAGE="$(printf '%s\n' "$m" | sed -E 's/^[0-9]+:[[:space:]]*image:[[:space:]]*//' | tr -d '\r' | xargs)"
+  # Variablen aufloesen (2026-12-30).
+  # Immich und Vaultwarden schreiben ihre Version NICHT als Literal, sondern
+  # als ${VERSION} bzw. ${IMMICH_VERSION:-release}. Ohne Aufloesung liest der
+  # Helfer den Platzhalter als Tag und vergleicht "${VAULTWARDEN_VERSION}"
+  # gegen echte Tags - das Ergebnis waere Unsinn ("sha256-..." als "neueste").
+  #
+  # Quelle ist die .env NEBEN der Compose-Datei (docker compose liest sie
+  # ebenfalls von dort) plus die Umgebung. `${VAR:-default}` wird unterstuetzt.
+  if [[ "$CURRENT_IMAGE" == *'${'* ]]; then
+    local envdatei
+    envdatei="$(dirname "$COMPOSE_FILE")/.env"
+    CURRENT_IMAGE="$(CURRENT_IMAGE="$CURRENT_IMAGE" ENVDATEI="$envdatei" python3 -c '
+import os, re
+img = os.environ["CURRENT_IMAGE"]
+env = {}
+p = os.environ.get("ENVDATEI", "")
+if p and os.path.isfile(p):
+    for zeile in open(p, encoding="utf-8", errors="replace"):
+        zeile = zeile.strip()
+        if not zeile or zeile.startswith("#") or "=" not in zeile:
+            continue
+        k, v = zeile.split("=", 1)
+        env[k.strip()] = v.strip().strip("\"").strip("\x27")
+def ersetze(m):
+    name = m.group(1)
+    default = m.group(2)
+    if name in env:
+        return env[name]
+    if default is not None:
+        return default
+    if name in os.environ:
+        return os.environ[name]
+    return m.group(0)
+print(re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}", ersetze, img))
+')"
+  fi
   CURRENT_TAG="${CURRENT_IMAGE##*:}"
   CURRENT_REPO="${CURRENT_IMAGE%:*}"
+  # Repo ohne Tag (falls kein ":" vorhanden) - sonst waere CURRENT_REPO
+  # identisch mit dem Image und der Vergleich ginge schief.
+  if [[ "$CURRENT_TAG" == "$CURRENT_REPO" ]]; then
+    CURRENT_TAG="latest"
+  fi
 }
 
 # --- Versionsvergleich -----------------------------------------------------
@@ -183,10 +245,104 @@ vergleiche_tag() {
 # Ohne Auth, ohne Rate-Limit-Ausnutzung: EIN Request pro Aufruf. Docker Hub
 # erlaubt 100 anonyme Anfragen je 6 Stunden - das Panel fragt beim Klick,
 # nicht im Minutentakt.
+# --- Tag-Quelle -------------------------------------------------------------
+# Nicht jedes Image liegt auf Docker Hub. Bis 2026-12-30 fragte dieses Skript
+# immer hub.docker.com/library/<repo> ab - fuer Nextcloud (library/nextcloud)
+# richtig, fuer Immich (ghcr.io) und Vaultwarden (User-Repo "vaultwarden/server",
+# nicht "library/...") fand es nichts und brach mit einem JSON-Fehler ab.
+#
+# REPO ist hier der volle Pfad ohne Registry, z.B. "vaultwarden/server" oder
+# "immich-app/immich-server". Die Registry steht in Spalte 4 der Tabelle als
+# Teil des Repos; wir zerlegen sie hier.
+#   docker.io / keine  -> hub.docker.com, "library/" nur bei nacktem Namen
+#   ghcr.io            -> ghcr.io API (anonymes Token + Tags-Liste)
+tag_quelle_teilen() {
+  REGISTRY="docker.io"
+  REPO_LOKAL="$REPO"
+  case "$REPO" in
+    */*.*/*|ghcr.io/*)
+      REGISTRY="${REPO%%/*}"
+      REPO_LOKAL="${REPO#*/}"
+      ;;
+  esac
+}
+
 hub_tags() {
-  curl -sS --max-time 20 \
-    "https://hub.docker.com/v2/repositories/library/${REPO}/tags?page_size=100&ordering=last_updated" \
-    || { echo "Docker Hub nicht erreichbar" >&2; exit 6; }
+  tag_quelle_teilen
+  case "$REGISTRY" in
+    docker.io)
+      local pfad="$REPO_LOKAL"
+      [[ "$pfad" != */* ]] && pfad="library/$pfad"
+      curl -sS --max-time 20 \
+        "https://hub.docker.com/v2/repositories/${pfad}/tags?page_size=100&ordering=last_updated" \
+        || { echo "Docker Hub nicht erreichbar" >&2; exit 6; }
+      ;;
+    ghcr.io)
+      # ghcr liefert seine Tag-Liste in Hash-Reihenfolge (commit-..., pr-...).
+      # Bei immich-server sind das 35.851 Tags ueber 36 Seiten - mit n=100
+      # kommt ein willkuerlicher Ausschnitt zurueck, in dem die neueste
+      # Version fehlt. Deshalb NICHT die Tag-Liste, sondern die GitHub-Releases
+      # des Projekts: dort steht die aktuelle Version eindeutig, und das Image
+      # wird anschliessend gegengeprueft.
+      local projekt releases
+      case "$REPO_LOKAL" in
+        immich-app/immich-server) projekt="immich-app/immich" ;;
+        *)                        projekt="" ;;
+      esac
+      if [[ -z "$projekt" ]]; then
+        echo "ghcr.io: kein Release-Projekt fuer $REPO_LOKAL bekannt" >&2
+        exit 6
+      fi
+      releases="$(curl -sS --max-time 20 \
+        "https://api.github.com/repos/${projekt}/releases?per_page=30" \
+        | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, list):
+    sys.exit(1)
+# Nur stabile Releases, Vorabversionen fliegen raus.
+out = [{"name": r["tag_name"]} for r in d
+       if isinstance(r, dict) and r.get("tag_name") and not r.get("prerelease")
+       and not r.get("draft")]
+print(json.dumps({"results": out}))
+')" || { echo "ghcr.io: Release-Liste nicht lesbar" >&2; exit 6; }
+      # Gegenprobe: existiert das Image zu diesem Tag wirklich? Ein Release
+      # heisst nicht automatisch, dass ein Image gebaut wurde.
+      local token v tags_vorhanden=""
+      token="$(curl -sS --max-time 20 \
+        "https://ghcr.io/token?scope=repository:${REPO_LOKAL}:pull" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))')"
+      if [[ -z "$token" ]]; then
+        echo "ghcr.io: kein Token erhalten" >&2
+        exit 6
+      fi
+      while IFS= read -r v; do
+        [[ -z "$v" ]] && continue
+        if curl -sS -o /dev/null --max-time 20 -H "Authorization: Bearer $token" \
+             -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json' \
+             -f "https://ghcr.io/v2/${REPO_LOKAL}/manifests/$v" >/dev/null 2>&1; then
+          tags_vorhanden="$v"
+          break
+        fi
+      done < <(printf '%s' "$releases" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("\n".join(r["name"] for r in d.get("results", [])))
+')
+      if [[ -z "$tags_vorhanden" ]]; then
+        echo "ghcr.io: kein passendes Image zu den Releases gefunden" >&2
+        exit 6
+      fi
+      printf '{"results":[{"name":"%s"}]}\n' "$tags_vorhanden"
+      ;;
+    *)
+      echo "Unbekannte Registry: $REGISTRY" >&2
+      exit 6
+      ;;
+  esac
 }
 
 # Filtert Tags auf die Variante des laufenden Images (z.B. '-apache') und
@@ -202,11 +358,25 @@ out = []
 for r in d.get("results", []):
     n = r["name"]
     # Nur Variant-Tags ohne Suffix wie -beta, -rc
-    if not n.endswith(variante):
+    if variante:
+        if not n.endswith(variante):
+            continue
+        ohne = n[: -len(variante)]
+    else:
+        ohne = n
+    # STRENG: es muss eine reine Versionsnummer sein.
+    # Bis 2026-12-30 reichte "endet mit der Variante" - damit kamen "latest",
+    # "testing", "alpine" und vor allem "sha256-6689..." durch. Die Sortierung
+    # vergleicht Ziffernbloecke, und "sha256-..." (256, 6689...) schlaegt
+    # "1.38.0" (1, 38, 0): Vaultwarden meldete einen sha256-Hash als neueste
+    # Version. Ein Tag ohne echte Versionsnummer ist kein Update-Kandidat.
+    if not re.fullmatch(r"[vV]?[0-9]+(\.[0-9]+)*", ohne):
         continue
-    if any(x in n for x in ("beta", "rc", "alpha", "-fpm")):
+    if any(x in n for x in ("beta", "rc", "alpha", "-fpm", "dev")):
         continue
-    out.append(n)
+    # Fuehrendes "v" (ghcr: v1.58.0) abschneiden - die Sortierung soll nur
+    # Ziffern sehen, und der Vergleich mit dem laufenden Tag ebenfalls.
+    out.append(ohne.lstrip("vV"))
 print(json.dumps(out))
 ' "$variante")" || exit 6
 
@@ -226,8 +396,35 @@ print(tags[-1] if tags else "")
 # Inhalt (das waere ein Restore-Test, nicht ein Update-Check).
 letztes_backup() {
   local f
-  f="$(ls -1t "$BACKUP_ROOT"/db/nextcloud-db-*.sql.gz 2>/dev/null | head -1)"
-  [[ -n "$f" ]] && printf '%s\n' "$f"
+  case "$BACKUP_ART" in
+    nc-db)
+      f="$(ls -1t "$BACKUP_DIR"/db/nextcloud-db-*.sql.gz 2>/dev/null | head -1)"
+      ;;
+    pg-db)
+      f="$(ls -1t "$BACKUP_DIR"/db/*.sql.gz 2>/dev/null | head -1)"
+      ;;
+    sqlite)
+      f="$(ls -1t "$BACKUP_DIR"/*.sqlite3 2>/dev/null | head -1)"
+      ;;
+    none)
+      return 0
+      ;;
+    *)
+      echo "Unbekannte Backup-Art: $BACKUP_ART" >&2
+      exit 3
+      ;;
+  esac
+  # WICHTIG (2026-12-30): Die Funktion muss IMMER mit 0 enden.
+  # Vorher stand hier `[[ -n "$f" ]] && printf ...` als letzter Befehl. Bei
+  # leerem $f liefert diese Zeile 1, und weil sie der letzte Befehl der
+  # Funktion ist, wird daraus der Rueckgabewert - unter `set -e` plus
+  # Command-Substitution bricht das Skript dann ab, BEVOR die eigene Meldung
+  # "Kein Backup gefunden" ausgegeben wird. Live beobachtet: exit 1 ohne Text,
+  # die Backup-Sperre feuerte nie.
+  if [[ -n "$f" ]]; then
+    printf '%s\n' "$f"
+  fi
+  return 0
 }
 
 # --- Befehle ----------------------------------------------------------------
@@ -245,10 +442,23 @@ case "$action" in
     # Variante aus dem Tag: "35.0.2-apache" -> "-apache". Besteht sie nur aus
     # Version und Punkt, ist es keine Variante.
     variante=""
-    if [[ "$CURRENT_TAG" =~ [a-z] ]]; then
-      variante="-${CURRENT_TAG##*-}"
+    # Eine Variante ist ein Suffix wie "-apache" (Nextcloud). Ein reines
+    # "v3.4.2" (Immich) ist KEINE Variante - das "v" ist ein Praefix. Bis
+    # 2026-12-30 wurde jedes Tag mit Buchstaben als Variante behandelt, bei
+    # Immich wurde daraus "-v3.4.2". Dann suchte der Filter nach Tags, die auf
+    # "-v3.4.2" enden, und fand nichts.
+    if [[ "$CURRENT_TAG" =~ ^[vV]?[0-9] ]] && [[ "$CURRENT_TAG" == *-* ]]; then
+      suffix="${CURRENT_TAG##*-}"
+      if [[ "$suffix" =~ ^[a-z] ]]; then
+        variante="-$suffix"
+      fi
     fi
     AKTUELL="${CURRENT_TAG%"$variante"}"     # "35.0.2"
+    # ghcr-Images tragen ihr "v" im Tag (v3.4.2). Die Tag-Liste liefert die
+    # Version ohne "v" - ohne diese Zeile waere "v3.4.2" nie gleich "3.4.2"
+    # und ein bereits aktuelles Image saehe wie ein Update aus.
+    AKTUELL="${AKTUELL#v}"
+    AKTUELL="${AKTUELL#V}"
     NEUESTE="$(hoechste_version "$variante" "$AKTUELL")"
     if [[ -z "$NEUESTE" ]]; then
       echo "Keine passenden Tags bei Docker Hub gefunden" >&2
@@ -307,28 +517,64 @@ print(json.dumps({
 
     # Das neue Image muss zu dem bisherigen Repo-Variante passen - sonst
     # waere ein Tippfehler ein kompletter Variantenwechsel (apache -> fpm).
-    ALT_REPO="${CURRENT_IMAGE%%:*}"
-    if [[ "$TAG_NEU" != *"${CURRENT_TAG##*.}"* ]] && [[ "$CURRENT_TAG" =~ [a-z] ]]; then
-      variante="-${CURRENT_TAG##*-}"
-      if [[ "$TAG_NEU" != *"$variante" ]]; then
-        echo "Tag $TAG_NEU passt nicht zur Variante $variante des laufenden Images" >&2
-        exit 2
+    # Variante wie im check-Zweig bestimmen: nur ein echtes Suffix wie
+    # "-apache" zaehlt. Ein "v3.4.2" ist KEINE Variante (siehe check-Zweig).
+    alt_variante=""
+    if [[ "$CURRENT_TAG" =~ ^[vV]?[0-9] ]] && [[ "$CURRENT_TAG" == *-* ]]; then
+      alt_suffix="${CURRENT_TAG##*-}"
+      if [[ "$alt_suffix" =~ ^[a-z] ]]; then
+        alt_variante="-$alt_suffix"
       fi
     fi
+    if [[ -n "$alt_variante" && "$TAG_NEU" != *"$alt_variante" ]]; then
+      echo "Tag $TAG_NEU passt nicht zur Variante $alt_variante des laufenden Images" >&2
+      exit 2
+    fi
+    # Praefix-Regel: haengt am laufenden Tag ein "v" (ghcr-Images wie Immich),
+    # muss der Ziel-Tag es auch haben - sonst zeigt der Tag auf ein Image,
+    # das es nicht gibt (ghcr: "4.0.1" -> manifest unknown).
+    alt_praefix=""
+    [[ "$CURRENT_TAG" == [vV]* ]] && alt_praefix="${CURRENT_TAG:0:1}"
+    if [[ -n "$alt_praefix" && "$TAG_NEU" != [vV]* ]]; then
+      TAG_NEU="${alt_praefix}${TAG_NEU}"
+      echo "Hinweis: Tag-Praefix '$alt_praefix' ergaenzt -> $TAG_NEU" >&2
+    fi
 
-    # 1) Es MUSS ein DB-Backup geben. Ohne Rueckweg kein Update.
+    # 1) Es MUSS eine Sicherung geben. Ohne Rueckweg kein Update.
+    #    Welche Art, haengt am Stack (Spalte 5). Der Grund ist ueberall
+    #    derselbe: ein Image-Update kann das Datenformat hochziehen, und ein
+    #    Downgrade faengt das nicht auf.
     backup="$(letztes_backup)"
-    if [[ -z "$backup" ]]; then
-      echo "Kein DB-Backup gefunden in $BACKUP_ROOT/db - Update abgelehnt." >&2
-      echo "Ein Nextcloud-Image-Update zieht die Datenbank hoch; ohne Backup ist " >&2
-      echo "ein Rueckweg nicht moeglich (Downgrade wird von Nextcloud verweigert)." >&2
+    if [[ "$BACKUP_ART" != "none" && -z "$backup" ]]; then
+      case "$BACKUP_ART" in
+        nc-db)
+          echo "Kein DB-Backup gefunden in $BACKUP_DIR/db - Update abgelehnt." >&2
+          echo "Ein Image-Update zieht die Datenbank hoch; ohne Backup ist ein" >&2
+          echo "Rueckweg nicht moeglich (Downgrade wird verweigert)." >&2
+          echo "Bitte nc-backup.service ausloesen: systemctl start nc-backup.service" >&2
+          ;;
+        pg-db)
+          echo "Kein Postgres-Backup gefunden in $BACKUP_DIR/db - Update abgelehnt." >&2
+          echo "Immich zieht beim Start Migrationen hoch. Ohne Dump davor ist ein" >&2
+          echo "Rueckweg nicht moeglich." >&2
+          echo "Bitte Sicherung anlegen: armory-stack-backup $stack" >&2
+          ;;
+        sqlite)
+          echo "Keine SQLite-Sicherung gefunden in $BACKUP_DIR - Update abgelehnt." >&2
+          echo "Vaultwarden haelt alle Daten in db.sqlite3. Ohne Kopie davor ist ein" >&2
+          echo "Rueckweg nicht moeglich." >&2
+          echo "Bitte Sicherung anlegen: armory-stack-backup $stack" >&2
+          ;;
+      esac
       exit 7
     fi
-    backup_alter_h=$(( ($(date +%s) - $(stat -c %Y "$backup")) / 3600 ))
-    if (( backup_alter_h > 24 * 14 )); then
-      echo "Letztes DB-Backup ist ${backup_alter_h}h alt (> 14 Tage) - Update abgelehnt." >&2
-      echo "Bitte nc-backup.service ausloesen: systemctl start nc-backup.service" >&2
-      exit 7
+    if [[ -n "$backup" ]]; then
+      backup_alter_h=$(( ($(date +%s) - $(stat -c %Y "$backup")) / 3600 ))
+      if (( backup_alter_h > 24 * 14 )); then
+        echo "Letzte Sicherung ist ${backup_alter_h}h alt (> 14 Tage) - Update abgelehnt." >&2
+        echo "Bitte eine neue anlegen: armory-stack-backup $stack" >&2
+        exit 7
+      fi
     fi
 
     # 2) Alten Stand sichern: Compose-Datei UND altes Image mit festem Tag.

@@ -63,8 +63,14 @@ MAX_LINES=2000
 STACKS="
 nextcloud|/opt/nextcloud/docker-compose.yml|nc-app nc-db nc-redis
 immich|/opt/immich/docker-compose.yml|
-vault|/opt/vault/docker-compose.yml|
+vaultwarden|/opt/vault/docker-compose.yml|
 "
+# Eintrag 2026-12-30: hiess bis heute "vault" (Ordnername). Das Panel leitet
+# den Stacknamen ueber stackNameAusControl ab, und das liefert seit demselben
+# Tag "vaultwarden" (feste Ausnahme-Tabelle). Zwei Helfer mit zwei Namen fuer
+# denselben Stack: der Update-Weg sprach "vaultwarden", der Start/Stop-Weg
+# "vault" - Starten endete in "Stack nicht erlaubt". Jetzt sprechen beide
+# denselben Namen.
 # Eintrag immich (2026-12-05): Dienste absichtlich LEER. Dann liest der
 # Helfer die Liste aus der Compose-Datei (docker compose config --services) -
 # und das sind genau vier: immich-server, immich-machine-learning, redis,

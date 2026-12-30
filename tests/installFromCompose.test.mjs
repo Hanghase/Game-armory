@@ -540,6 +540,12 @@ test('armory-docker-ctl kennt create und nur erlaubte Stacks', () => {
   // bereits existierende Container).
   assert.match(helfer, /compose up -d --no-color/,
     'create-Zweig ruft kein "compose up -d"');
-  // vault muss in der Stack-Tabelle stehen, sonst exit 9.
-  assert.match(helfer, /^vault\|/m, 'Stack vault fehlt in der Tabelle');
+  // vaultwarden muss in der Stack-Tabelle stehen, sonst exit 9.
+  //
+  // 2026-12-30: Hier stand "/^vault\|/m" - der Test zementierte den Fehler.
+  // Das Panel leitet den Stacknamen ueber stackNameAusControl ab und schickt
+  // seit heute "vaultwarden"; der Helfer kannte aber nur "vault". Starten
+  // endete in "Stack nicht erlaubt". Der Test war gruen, weil der Fehler
+  // in ihm selbst stand - er pruefte die Tabelle gegen den falschen Sollwert.
+  assert.match(helfer, /^vaultwarden\|/m, 'Stack vaultwarden fehlt in der Tabelle');
 });

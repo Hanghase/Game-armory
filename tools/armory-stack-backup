@@ -1,0 +1,151 @@
+#!/bin/bash
+# Game-Armory - Sicherung vor einem Image-Update (privilegierter Helfer)
+#
+# Aufruf:  armory-stack-backup <stack>
+#
+# Legt die Sicherung an, die armory-docker-update als Rueckweg verlangt.
+# Die Grenze ist dieselbe wie dort: ein NAME aus fester Tabelle, niemals ein
+# Pfad und niemals ein frei gewaehlter Befehl.
+#
+# Was dieses Skript NIEMALS tut:
+#   - einen Stack anhalten (pg_dump und sqlite3 .backup laufen im Betrieb)
+#   - alte Sicherungen loeschen, nur weil sie alt sind (Aufbewahrung: 10 Stueck)
+#   - einen Dienst neu starten
+#
+# Warum es das gibt (2026-12-30): Immich und Vaultwarden waren im
+# Update-Helfer nie eingetragen und hatten entsprechend auch keine Sicherung.
+# Ein Update-Knopf ohne Rueckweg waere der falsche erste Schritt.
+
+set -euo pipefail
+
+# Format: <name>|<art>|<sicherungs-verzeichnis>|<container>|<quelle>|<db-name>
+#
+# <quelle> ist bei sqlite das Verzeichnis mit db.sqlite3, bei pg-db ungenutzt.
+# <db-name> ist bei pg-db die DATENBANK auf dem Server - nicht der User und
+# nicht die Standard-DB "postgres". Ein pg_dump auf "postgres" laeuft
+# fehlerfrei durch und schreibt 0 Tabellen: er sieht aus wie eine Sicherung,
+# ist aber keine.
+STACKS="
+immich|pg-db|/opt/immich/backups|immich_postgres||immich
+vaultwarden|sqlite|/opt/vault/backups||/opt/vault/data|
+"
+
+AUFBEWAHREN=10
+
+stack="${1:-}"
+
+pruefe_stack() {
+  local name="${1:-}"
+  if [[ -z "$name" ]]; then
+    echo "Stack nicht erlaubt: (fehlt)" >&2
+    exit 9
+  fi
+  if [[ ! "$name" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    echo "Stack nicht erlaubt: $name" >&2
+    exit 9
+  fi
+  local zeile
+  while IFS= read -r zeile; do
+    [[ -z "$zeile" ]] && continue
+    [[ "${zeile%%|*}" == "$name" ]] && return 0
+  done <<< "$STACKS"
+  echo "Stack nicht erlaubt: $name" >&2
+  exit 9
+}
+
+stack_feld() {
+  local name="$1" feld="$2" zeile
+  while IFS= read -r zeile; do
+    [[ -z "$zeile" ]] && continue
+    if [[ "${zeile%%|*}" == "$name" ]]; then
+      printf '%s\n' "$zeile" | cut -d'|' -f"$feld"
+      return 0
+    fi
+  done <<< "$STACKS"
+  return 1
+}
+
+pruefe_stack "$stack"
+
+ART="$(stack_feld "$stack" 2)"
+ZIEL="$(stack_feld "$stack" 3)"
+CONTAINER="$(stack_feld "$stack" 4)"
+QUELLE="$(stack_feld "$stack" 5)"
+DBNAME="$(stack_feld "$stack" 6)"
+
+stamp="$(date +%Y-%m-%d_%H%M)"
+
+case "$ART" in
+  pg-db)
+    mkdir -p "$ZIEL/db"
+    if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+      echo "Container $CONTAINER laeuft nicht - Sicherung nicht moeglich." >&2
+      exit 5
+    fi
+    datei="$ZIEL/db/${stack}-db-${stamp}.sql.gz"
+    # pg_dump im Container, gzip auf dem Host. -T, weil dies ein Skript ist.
+    if [[ -z "$DBNAME" ]]; then
+      echo "Keine Datenbank fuer $stack eingetragen" >&2
+      exit 3
+    fi
+    if ! docker exec "$CONTAINER" pg_dump -U postgres -d "$DBNAME" --clean --if-exists | gzip > "$datei.tmp"; then
+      echo "pg_dump fehlgeschlagen" >&2
+      rm -f "$datei.tmp"
+      exit 6
+    fi
+    mv "$datei.tmp" "$datei"
+    ;;
+  sqlite)
+    mkdir -p "$ZIEL"
+    if [[ ! -f "$QUELLE/db.sqlite3" ]]; then
+      echo "SQLite-Datei fehlt: $QUELLE/db.sqlite3" >&2
+      exit 5
+    fi
+    datei="$ZIEL/${stack}-db-${stamp}.sqlite3"
+    # WAL-bewusst: eine nackte Kopie ohne WAL kann "malformed" melden. sqlite3
+    # .backup schreibt einen konsistenten Stand in eine neue Datei. Der
+    # WAL-Modus laesst das auch bei laufendem Betrieb zu.
+    if ! sqlite3 "$QUELLE/db.sqlite3" ".backup '$datei.tmp'"; then
+      echo "sqlite3 .backup fehlgeschlagen" >&2
+      rm -f "$datei.tmp"
+      exit 6
+    fi
+    chmod 600 "$datei.tmp"
+    mv "$datei.tmp" "$datei"
+    ;;
+  *)
+    echo "Unbekannte Backup-Art: $ART" >&2
+    exit 3
+    ;;
+esac
+
+# Inhalt pruefen: eine leere Datei ist keine Sicherung.
+if [[ ! -s "$datei" ]]; then
+  echo "Sicherung ist leer: $datei" >&2
+  exit 6
+fi
+# Bei Postgres zusaetzlich: enthaelt der Dump ueberhaupt Tabellen? Ein pg_dump
+# auf die falsche Datenbank ist 0 Tabellen gross und faellt sonst nicht auf.
+if [[ "$ART" == "pg-db" ]]; then
+  tabellen="$(zcat "$datei" | grep -c '^CREATE TABLE' || true)"
+  if (( tabellen == 0 )); then
+    echo "Sicherung enthaelt keine Tabellen (Datenbank '$DBNAME' falsch?) - verworfen: $datei" >&2
+    rm -f -- "$datei"
+    exit 6
+  fi
+  echo "  Tabellen im Dump: $tabellen"
+fi
+
+# Aufbewahrung: nur die neuesten behalten, nichts loeschen ohne Grund.
+if [[ "$ART" == "pg-db" ]]; then
+  mapfile -t alt < <(ls -1t "$ZIEL"/db/*.sql.gz 2>/dev/null || true)
+else
+  mapfile -t alt < <(ls -1t "$ZIEL"/*.sqlite3 2>/dev/null || true)
+fi
+if (( ${#alt[@]} > AUFBEWAHREN )); then
+  for f in "${alt[@]:$AUFBEWAHREN}"; do
+    rm -f -- "$f"
+  done
+fi
+
+echo "Sicherung angelegt: $datei ($(du -h "$datei" | cut -f1))"
