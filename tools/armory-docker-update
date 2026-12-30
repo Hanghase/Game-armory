@@ -539,6 +539,13 @@ print(json.dumps({
       TAG_NEU="${alt_praefix}${TAG_NEU}"
       echo "Hinweis: Tag-Praefix '$alt_praefix' ergaenzt -> $TAG_NEU" >&2
     fi
+    # Repo-Teil des laufenden Images ("ghcr.io/immich-app/immich-server").
+    # Beim Umbau am 2026-12-30 ging die Zuweisung verloren, die zwei
+    # Verwendungen weiter unten blieben stehen - unter `set -u` brach jedes
+    # apply mit "ALT_REPO: unbound variable" ab, BEVOR etwas geschrieben
+    # wurde. `check` war davon nicht betroffen; deshalb fiel es erst beim
+    # ersten echten Update auf.
+    ALT_REPO="$CURRENT_REPO"
 
     # 1) Es MUSS eine Sicherung geben. Ohne Rueckweg kein Update.
     #    Welche Art, haengt am Stack (Spalte 5). Der Grund ist ueberall
