@@ -60,6 +60,52 @@ test('apply haengt den Tag als letztes Argument an', async () => {
   ]);
 });
 
+// --- Immich und Vaultwarden (2026-12-30) -----------------------------------
+//
+// Diese zwei Bloecke pruefen den AUFRUFER, nicht nur die Umrechnung. Ein
+// Test fuer stackNameAusControl allein wuerde nicht bemerken, wenn
+// dockerImageUpdate den Namen gar nicht erst benutzt - oder wenn es einen
+// anderen Pfad nimmt. Genau diese Luecke hat den Fehler monatelang verdeckt:
+// die Umrechnung war "logisch richtig", das Ergebnis aber falsch.
+
+const VAULT_CONTROL = {
+  compose: '/opt/vault/docker-compose.yml',
+  services: ['vaultwarden'],
+};
+
+const IMMICH_CONTROL = {
+  compose: '/opt/immich/docker-compose.yml',
+  services: ['immich-server'],
+};
+
+test('Vaultwarden: der Helfer bekommt "vaultwarden", nicht "vault"', async () => {
+  const { run, aufrufe } = attrappe(JSON.stringify({ updateAvailable: true }));
+  const r = await dockerImageUpdate(VAULT_CONTROL, 'vaultwarden', 'check', null, { run });
+  assert.equal(r.ok, true);
+  assert.deepEqual(aufrufe, [
+    ['sudo', '-n', '/usr/local/bin/armory-docker-update', 'vaultwarden', 'check'],
+  ],
+  'Mit "vault" antwortet der Helfer "Stack nicht erlaubt: vault"');
+});
+
+test('Immich: der Helfer bekommt "immich"', async () => {
+  const { run, aufrufe } = attrappe(JSON.stringify({ updateAvailable: true }));
+  const r = await dockerImageUpdate(IMMICH_CONTROL, 'immich-server', 'check', null, { run });
+  assert.equal(r.ok, true);
+  assert.deepEqual(aufrufe, [
+    ['sudo', '-n', '/usr/local/bin/armory-docker-update', 'immich', 'check'],
+  ]);
+});
+
+test('Immich: apply gibt den Tag weiter (Major-Sprung 3.4.2 -> 4.0.1)', async () => {
+  const { run, aufrufe } = attrappe('fertig');
+  const r = await dockerImageUpdate(IMMICH_CONTROL, 'immich-server', 'apply', '4.0.1', { run });
+  assert.equal(r.ok, true);
+  assert.deepEqual(aufrufe, [
+    ['sudo', '-n', '/usr/local/bin/armory-docker-update', 'immich', 'apply', '4.0.1'],
+  ]);
+});
+
 test('"apply" ist KEINE dockerAction - der alte Weg bleibt geschlossen', async () => {
   // Wichtig: wer apply ueber dockerAction versucht, muss abgelehnt werden.
   // Das ist die Trennung zwischen Serversteuerung und Code-Wechsel.

@@ -37,6 +37,20 @@ const DOCKER_SERVICE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 // Ziffern, _ und -. Dieselbe Form wie pruefe_stack im Helfer.
 const STACK_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
+// Ausnahmen von der Verzeichnis-Regel (2026-12-30).
+//
+// Der Ordner heisst bei Vaultwarden `/opt/vault`, der Helfer kennt den Stack
+// aber als `vaultwarden`. Bis hier galt nur "Ordner = Stackname", also kam
+// beim Panel `vault` an - und der Helfer antwortete "Stack nicht erlaubt".
+// Der Update-Knopf konnte deshalb nie funktionieren, ganz gleich wie oft man
+// ihn drueckte.
+//
+// Bewusst eine feste Tabelle und keine Rate-Regel: der Name, der beim Helfer
+// ankommt, darf nicht davon abhaengen, wie ein Ordner zufaellig heisst.
+const STACK_NAME_JE_VERZEICHNIS = new Map([
+  ['/opt/vault', 'vaultwarden'],
+]);
+
 /**
  * Leitet den Stacknamen aus dem Sword ab.
  *
@@ -55,6 +69,10 @@ export function stackNameAusControl(control) {
   const m = /^\/(?:[^/]+\/)*([^/]+)\/(?:docker-)?compose\.ya?ml$/.exec(compose.trim());
   if (!m) return null;
   const name = m[1];
+  // Ausnahme-Tabelle: Verzeichnis -> Stackname des Helfers.
+  const verzeichnis = compose.trim().replace(/\/[^/]+$/, '');
+  const ausnahme = STACK_NAME_JE_VERZEICHNIS.get(verzeichnis);
+  if (ausnahme) return ausnahme;
   return STACK_NAME_RE.test(name) ? name : null;
 }
 
